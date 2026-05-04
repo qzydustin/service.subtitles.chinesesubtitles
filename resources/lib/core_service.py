@@ -1,25 +1,8 @@
 # -*- coding: utf-8 -*-
-"""
-Subtitle add-on for Kodi 19+ (ChineseSub)
-Copyright (C) <2025>  <qzydustin>
-
-This program is free software; you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation; either version 2 of the License, or
-(at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License along
-with this program; if not, write to the Free Software Foundation, Inc.,
-51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
-"""
 
 import os
 import sys
+import urllib.parse
 
 import xbmc
 import xbmcaddon
@@ -81,7 +64,8 @@ def Search(items):
     for provider, agent in agents.items():
         try:
             results = agent.search(items, candidate=candidate)
-        except Exception:
+        except Exception as e:
+            logger.log("Search", "Provider [%s] failed: %s" % (provider, e), level=xbmc.LOGWARNING)
             results = []
         for s in results or []:
             tags = s.get('tags', {})
@@ -108,21 +92,12 @@ def Download(url, provider=None):
 
 
 def get_params():
-    param = []
+    param = {}
     paramstring = sys.argv[2]
     if len(paramstring) >= 2:
-        params = paramstring
-        cleanedparams = params.replace('?', '')
-        if (params[len(params) - 1] == '/'):
-            params = params[0:len(params) - 2]
-        pairsofparams = cleanedparams.split('&')
-        param = {}
-        for i in range(len(pairsofparams)):
-            splitparams = {}
-            splitparams = pairsofparams[i].split('=')
-            if (len(splitparams)) == 2:
-                param[splitparams[0]] = splitparams[1]
-
+        parsed = urllib.parse.parse_qs(paramstring.lstrip('?'), keep_blank_values=True)
+        for key, values in parsed.items():
+            param[key] = values[0]
     return param
 
 
