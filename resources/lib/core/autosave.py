@@ -8,7 +8,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-from .matcher import episode_marker, season_number
+from .matcher import coverage, parse_filename
 from .models import languages_in
 
 _LANG_CODE = r'(?:chs|cht|chi|eng|zho|jpn|kor|sc|tc)'
@@ -39,18 +39,11 @@ BILINGUAL_RE = re.compile(
 
 # ---- what a name says it covers ----
 
-_SEASON_RE = re.compile(r'(?<![a-z0-9])(?:s|season[\s._]*)(\d{1,2})(?![a-z0-9])'
-                        r'|(?<!\d)(\d{1,2})(?:st|nd|rd|th)[\s._]+season'
-                        r'|第\s*([一二三四五六七八九十\d]+)\s*季', re.I)
-# S01E01-E02, E01E02, EP01-12, 第01-02集; not E01-1080p or E05-5.1
-_SPAN_RE = re.compile(
-    r'(?<![a-z])ep?(\d{1,3})'
-    r'(?:(?:[\s._]*(?:[-~&+][\s._]*)?(?:s\d{1,2}[\s._]*)?ep?|[-~&+])(\d{1,3}))+'
-    r'(?:v\d)?(?![a-z0-9]|\.\d\b)'
-    r'|第\s*(\d{1,3})\s*[-~&+至到、]\s*第?\s*(\d{1,3})\s*[集话話]', re.I)
-_SPECIAL_RE = re.compile(r'(?<![a-z])(?:ova|oad|sp|ncop|nced)s?(?![a-z])|番外|特[别別]篇|特典', re.I)
-_SPECIAL_WORD_RE = re.compile(r'(?<![a-z])specials?(?![a-z])', re.I)
-_SPECIAL_FOLDER_RE = re.compile(r'(?:ova|oad|sp|special)s?', re.I)
+# A folder of specials: "SPs", "Show OVA", "[Show][OVA][1080p]", "番外篇". One
+# that adds them to the episodes ("TV+SP") or has the word in its title is not.
+_SP = r'(?:ova|oad|sp|special)s?'
+_SPECIAL_FOLDER_RE = re.compile(rf'(?:[^+&]*[\s._-])?{_SP}|.*[\[(]{_SP}[\])].*'
+                                r'|[^+&]*(?:番外|特[别別]篇|特典)[^+&]*', re.I)
 
 
 @dataclass(frozen=True)
@@ -68,25 +61,14 @@ class _Marks:
 
 
 def _marks(name):
+    """coverage() of a file's own name, with its folders for what that omits."""
     *folders, base = name.split("/")
-    season, first = episode_marker(base)
-    last = first
-    m = _SPAN_RE.search(base)
-    if m:
-        start, end = int(m.group(1) or m.group(3)), int(m.group(2) or m.group(4))
-        if end > start and first in (None, start):
-            first, last = start, end
-    for part in [base, *reversed(folders)]:
-        if season is not None:
-            break
-        m = _SEASON_RE.search(part)
-        if m:
-            season = season_number(m.group(1) or m.group(2) or m.group(3))
-    special = (season == 0 or bool(_SPECIAL_RE.search(base))
-               # "Special" is also an ordinary title word: S01E05 outranks it
-               or season is None and bool(_SPECIAL_WORD_RE.search(base))
-               or any(_SPECIAL_FOLDER_RE.fullmatch(f) for f in folders))
-    return _Marks(season, first, last, special)
+    own = coverage(base)
+    seasons = next((c.seasons for c in (own, *map(coverage, reversed(folders))) if c.seasons), ())
+    season = seasons[0] if len(seasons) == 1 else None
+    first, last = (own.episodes[0], own.episodes[-1]) if own.episodes else (None, None)
+    return _Marks(season, first, last, own.special or season == 0
+                  or any(_SPECIAL_FOLDER_RE.fullmatch(f) for f in folders))
 
 
 def _contradicts(sub, video):
@@ -100,6 +82,19 @@ def _contradicts(sub, video):
 
 
 # ---- mapping files to videos ----
+
+def _same_show(stem, other):
+    """Whether two videos of one folder may be of the same show. A name that
+    states no title ("01") or year does not speak against it."""
+    a, b = parse_filename(stem), parse_filename(other)
+    titles = [re.sub(r"\W+", "", unicodedata.normalize("NFKC", p["title"])).casefold()
+              for p in (a, b)]
+    return ("" in titles or titles[0] == titles[1]) and ("" in (a["year"], b["year"])
+                                                         or a["year"] == b["year"])
+
+
+SEASON_MAX = 40     # more episodes than this in one pack count through several seasons
+
 
 def _tagged_stem(stem, name, used):
     tag = lang_tag(name)
@@ -118,10 +113,11 @@ def rename_map(sub_names, video_stem, sibling_stems, season=None):
     A single subtitle goes to the playing video's stem unless its name says
     it is for another episode. A marker-less video with unmarked files
     (movie twins) maps everything to that stem. In a pack, each file goes to
-    the video with the same season and episodes; `season` is the playing
+    the video of this show with the same season and episodes; `season` is the playing
     season when the video's name does not say it. Whatever stays uncertain
     is left out for the manual pick: a file without a season in a pack of
-    several, OVA and SP files, a file covering more episodes than the video,
+    several or, past season 1, of more than SEASON_MAX episodes (absolute
+    numbers), OVA and SP files, a file covering more episodes than the video,
     two videos that fit equally well. A language tag always survives the
     rename (Video.chs.ass / Video.cht.ass never overwrite each other across
     downloads); leftover collisions get a numeric tail.
@@ -137,10 +133,14 @@ def rename_map(sub_names, video_stem, sibling_stems, season=None):
     elif playing.first is None and all(sub.first is None for sub in subs.values()):
         stems = {name: video_stem for name, sub in subs.items() if sub.special == playing.special}
     else:
-        videos = {stem: _marks(stem) for stem in dict.fromkeys([video_stem, *sibling_stems])}
-        packed = {sub.season for sub in subs.values()} - {None}
+        videos = {stem: _marks(stem) for stem in dict.fromkeys([video_stem, *sibling_stems])
+                  if _same_show(video_stem, stem)}
+        packed = {sub.season for sub in subs.values()} - {None, 0}
         # what a file without a season belongs to; bare numbers never mean specials
         default = next(iter(packed)) if len(packed) == 1 else None if packed else season
+        numbers = {sub.first for sub in subs.values()}
+        if not packed and (season or 0) > 1 and len(numbers) > SEASON_MAX:
+            default = None
         for name, sub in subs.items():
             if not sub.placed or sub.season is None and (len(packed) > 1 or default == 0):
                 continue
@@ -199,9 +199,11 @@ def fanout_names(mapping, picked, video_stem="", preferred=("chs", "cht", "eng")
 
 def writable(targets, existing):
     """The target file names that may be written: those the folder does not
-    hold yet. Compared the way case-insensitive disks and macOS shares do."""
+    hold yet, a .sub together with its .idx. Compared the way
+    case-insensitive disks and macOS shares do."""
     def key(name):
         return unicodedata.normalize("NFC", name).casefold()
 
     taken = {key(name) for name in existing}
-    return [name for name in targets if key(name) not in taken]
+    return [name for name in targets if key(name) not in taken
+            and not (name.lower().endswith(".sub") and key(name[:-4] + ".idx") in taken)]

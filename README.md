@@ -1,6 +1,13 @@
-# ChineseSubtitles
+# ChineseSub
 
-Kodi 21+ 中文字幕插件，支持从 SubHD 和 Zimuku 搜索下载字幕，自动绕过 Zimuku 的云锁验证码。
+Kodi 21+ 中文字幕插件，同时搜索 Zimuku、ASSRT 射手网(伪)、SubHD 和 OpenSubtitles.com，把字幕下载、解压并对应到正在播放的那一集。
+
+- 四个字幕源并行搜索，一个源出错不影响其他源；结果按你设置的字幕源顺序分组，组内最匹配的在前。
+- 用豆瓣、IMDb、TMDB 的编号核对各网站上的作品；还分不清时才请你选一次，并记住你的选择。
+- 整季字幕包按集保存，同一文件夹里的其他集也能用上，默认不覆盖已有字幕。
+- 网站要求人工验证时，可以用手机完成验证和下载，再经局域网把文件传给 Kodi。
+
+Zimuku、SubHD 和 OpenSubtitles.com 不需要账号；ASSRT 需要 Token，没有填写时会被跳过。
 
 ## 安装
 
@@ -18,25 +25,87 @@ Kodi 21+ 中文字幕插件，支持从 SubHD 和 Zimuku 搜索下载字幕，�
 
 也可以从[下载页面](https://qzydustin.github.io/service.subtitles.chinesesubtitles/)直接下载。
 
+从 1.x 升级时，旧设置会清空一次，请重新检查设置；视频和已保存的字幕不受影响。
+
 ## 使用
 
 1. 播放影片，打开字幕下载界面，选择 ChineseSub。
-2. 确认影视条目，选择字幕下载。
-3. 字幕自动按视频命名并保存到视频旁（或播放器设置的字幕目录），多集字幕包按集分发；无法匹配当前影片时才需手动选择文件。
+2. 如果出现「请确认影视条目」，选择正确的作品。
+3. 选择字幕。字幕由 Kodi 按自己的字幕存储设置保存并加载。
+4. 字幕包里有几个版本适合当前视频，或无法确定哪个文件适合时，按提示选择文件。
+5. 如果字幕的时间轴和影片长度明显不符，例如字幕在影片中段就结束，插件会先询问是否仍要使用。
 
-建议先完成刮削，确保片名、年份、季/集信息正确。
+建议先完成刮削，确保片名、年份、季/集信息正确。没有结果时，插件会提示修正片名、类型、年份、季集后重搜；也可以在字幕窗口手动搜索，例如输入 `Breaking Bad S04E13`。
 
-## 开发与排查
+## 设置
 
-代码分两层：`resources/lib/core` 是纯 Python 字幕库（Zimuku 作品定位、豆瓣 ID 关联 SubHD 双站字幕、下载解压、过滤排序、自动保存，不依赖 Kodi，可独立使用与测试）；`resources/lib/kodi` 是 Kodi 适配层（对话框、列表、设置、rar/7z 解压等 xbmc 交互）。
+| 分类 | 要点 |
+| --- | --- |
+| 字幕源 | 启用哪些源、结果显示顺序，以及 ASSRT 和 OpenSubtitles.com 的账号 |
+| 搜索与筛选 | 语言、来源、格式和「只要双语字幕」。AI 翻译和机器翻译默认不显示；网站没有标明语言、来源或格式的字幕照常显示；打开「只要双语字幕」后，只显示标为双语的 |
+| 下载 | 整季字幕包按集保存、是否覆盖已有字幕、手机辅助下载 |
+| 网络 | 整次搜索的时限（默认 25 秒）、单个请求的时限（默认 10 秒）、代理 |
+| 维护 | 检查字幕源、清除缓存 |
 
-本插件依赖 SubHD、Zimuku 两个外部站点，站点改版或防爬策略变化都会影响可用性。
-反馈「字幕源有问题」时，可先运行健康检查定位是哪个环节：
+### ASSRT Token
 
-    python3 tests/test_external_health.py          # 轻量：搜索链路 + SubHD 下载 API
-    python3 tests/test_external_health.py --full   # 完整：真实下载并解压字幕
+1. 在 [assrt.net](https://assrt.net/) 注册并登录。
+2. 在用户面板中查看 32 位 API Token。
+3. 填到「字幕源 → ASSRT 账号 → API Token」。
 
-也可运行完整测试套件（联网）：`pytest tests/`。SubHD 下载接口频繁调用会被限流（「下载频率过高」），稍等几分钟即可恢复。
+ASSRT 限制每分钟的请求次数，同一 Token 或同一网络的人共用。提示「请求过于频繁」时，等一分钟再试。
+
+### OpenSubtitles.com 账号
+
+不需要申请 API Key，插件自带。不登录时每个 IP 每天可以下载 5 次；在「字幕源 → OpenSubtitles.com 账号」填写用户名和密码后，下载使用你账号的额度。
+
+### 密钥的保存方式
+
+Kodi 把 Token、用户名和密码**不加密**地保存在插件的设置文件里。输入框只是在屏幕上隐藏 Token 和密码，能读取 Kodi 数据目录或其备份的人就能看到它们。请不要使用与其他网站相同的密码，也不要分享这个文件。代理地址里的密码也不加密保存，而且会显示在屏幕上。插件不会把这些内容写进日志，缓存里也没有它们的原文。
+
+## 手机辅助下载
+
+自动下载遇到人工验证、限流、认证失败或文件暂不可用，并且有官方页面可以打开时，插件会询问是否改用手机：
+
+1. 用手机扫描 Kodi 上的二维码，或在手机浏览器输入显示的地址。
+2. 在打开的网页上进入官方页面，自己完成验证并下载。
+3. 回到该网页，选择刚下载的字幕或压缩包，确认来源后发送。不需要解压。
+
+限制：
+
+- 手机和 Kodi 必须在同一局域网。访客 Wi-Fi、路由器的客户端隔离、VPN 或 Kodi 设备的防火墙都可能让手机连不上，插件不会修改这些设置。
+- 只支持私有 IPv4 地址，临时网页最多开启 10 分钟，单个文件不超过 64 MB。
+- 文件直接从手机传到 Kodi，不经过任何云端。局域网内的传输是未加密的 HTTP。
+- SubHD 可能要求关注微信公众号来验证，这时手机上需要有微信。
+- ASSRT 会打开按字幕名搜索的网页（有时只能打开首页），需要自己在站内找到对应的字幕。
+
+插件不会绕过 Cloudflare Turnstile 或微信验证。唯一自动应答的是 Zimuku 的数字图片验证码，由插件在本机识别。
+
+## 遇到问题
+
+先运行「设置 → 维护 → 检查字幕源」，可以检查一个或全部字幕源，不消耗下载额度。
+
+| 字幕源 | 检查的环节 |
+| --- | --- |
+| Zimuku、SubHD | 搜索、详情、下载入口 |
+| ASSRT | Token 是否有效 |
+| OpenSubtitles.com | 登录（填写了账号时）、搜索 |
+
+- 「需要人工验证」出现在「下载」一行时，搜索仍可用，下载可以借助手机；出现在「搜索」一行时，这个网站暂时搜不了，请稍后再试。
+- 「请求过于频繁」：请稍后再试。
+- 「超时」：网站没有响应。其他网站正常时，插件会在 5 分钟内跳过它；清除缓存可以立即重试。
+- 「返回内容无法识别」：多半是网站改版，请到 [GitHub](https://github.com/qzydustin/service.subtitles.chinesesubtitles/issues) 反馈并附上检查结果。
+
+## 开发
+
+[docs/architecture.md](docs/architecture.md) 说明代码结构和搜索流程，[docs/providers.md](docs/providers.md) 说明各站接口和如何新增字幕源。
+
+    python3 -m pip install pytest requests beautifulsoup4
+    python3 -m pytest           # 离线测试
+    python3 -m pytest --live    # 另外访问真实网站，请勿频繁运行
+    ./package.sh                # 把已提交的 HEAD 打包到 dist/
+
+联网测试从环境变量读取密钥，没有设置时跳过相应测试：`CHINESESUB_ASSRT_TOKEN`、`CHINESESUB_OPENSUBTITLES_API_KEY`（可以用插件自带的 Key）。OpenSubtitles.com 的联网测试每次会用掉一次下载额度。
 
 ## 许可
 
@@ -44,9 +113,11 @@ GPL-3.0-only
 
 ## 致谢
 
-- [svg-captcha-recognize](https://github.com/haua/svg-captcha-recognize) — 历史上的 SubHD 验证码处理启发（该形式已随站点改版移除）。
+- 字幕服务由 [assrt.net](https://assrt.net/) 提供。
+- [QR Code generator library](https://github.com/nayuki/QR-Code-generator)（Project Nayuki，MIT 许可）— 二维码生成代码的来源。
+- [svg-captcha-recognize](https://github.com/haua/svg-captcha-recognize) — SubHD 旧版验证码处理的启发，相关代码已不在插件中。
 - [zimuku_for_kodi](https://github.com/pizzamx/zimuku_for_kodi) — Zimuku 站点流程参考。
-- Zimuku 和 SubHD 提供的字幕资源，以及字幕作者的无偿奉献。
+- Zimuku、ASSRT、SubHD 和 OpenSubtitles.com 提供的字幕资源，以及字幕作者的无偿奉献。
 
 ## 声明
 

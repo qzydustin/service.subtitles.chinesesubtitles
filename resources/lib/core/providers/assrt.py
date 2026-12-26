@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """ASSRT (assrt.net), a text search over subtitles. API: https://secure.assrt.net/api/doc"""
 import re
+import urllib.parse
 
-from ..http import MAX_FILE_BYTES, ok, retry_after
-from ..matcher import coverage
+from ..http import MAX_FILE_BYTES, filename_from_headers, ok, retry_after
+from ..matcher import coverage, release_titles
 from ..models import (AUTH_FAILED, DOWNLOAD_UNAVAILABLE, FORMATS, NETWORK_ERROR, NO_RESULTS,
                       PARSE_ERROR, RATE_LIMITED, TV, DownloadedFile, ProviderError,
                       SubtitleCandidate, languages_in)
@@ -23,7 +24,7 @@ SUBTYPES = {"subrip": "srt", "srt": "srt", "ass": "ass", "ssa": "ssa", "vobsub":
 def _queries(media):
     """Search texts, narrowest first. The site ignores punctuation at best
     and answers some of it with an error, so only words are sent."""
-    names = list(dict.fromkeys(t for t in (media.original_title, *media.titles) if t))
+    names = release_titles(media.titles)
     if not names:
         return []
     if media.media_type != TV:
@@ -42,7 +43,7 @@ def _queries(media):
 
 def _subtitle_files(row):
     return [f for f in row.get("filelist") or []
-            if f["f"].rsplit(".", 1)[-1].lower() in FORMATS]
+            if (f.get("f") or "").rsplit(".", 1)[-1].lower() in FORMATS]
 
 
 class Assrt(Provider):
@@ -57,8 +58,8 @@ class Assrt(Provider):
                              auth={"Authorization": f"Bearer {self.settings['token']}"})
         try:
             data = resp.json()
-            status = data["status"]
-        except (ProviderError, KeyError, TypeError):
+            status = int(data["status"])
+        except (ProviderError, KeyError, TypeError, ValueError):
             ok(resp)
             raise ProviderError(PARSE_ERROR, "unknown reply")
         if status == 0:
@@ -91,7 +92,7 @@ class Assrt(Provider):
         """The title joins both names: one has the Chinese title, the other
         the release. Files say best which episodes an archive holds."""
         native, video = row.get("native_name") or "", row.get("videoname") or ""
-        names = [native] if video in ("不知道", native) else [native, video]
+        names = [name for name in dict.fromkeys((native, video)) if name not in ("", "不知道")]
         files = [f["f"].rsplit("/", 1)[-1] for f in _subtitle_files(row)]
         covers = [coverage(name) for name in files]
         seasons = {s for c in covers for s in c.seasons}
@@ -100,14 +101,18 @@ class Assrt(Provider):
         lang = row.get("lang") or {}
         flags = [key[4:] for key, on in (lang.get("langlist") or {}).items() if on]  # "langchs"
         langs = [*flags, *languages_in(lang.get("desc") or "")]
+        if "dou" in flags and not {"chs", "cht", "yue"} & set(langs):
+            langs = []  # bilingual with only the foreign half named: the Chinese half is unknown
         formats = ([f.rsplit(".", 1)[-1].lower() for f in files]
                    or [SUBTYPES.get(word) for word in
                        re.findall("[a-z]+", (row.get("subtype") or "").lower())])
-        machine = int(row.get("vote_machine_translate") or 0) > 0
+        votes = str(row.get("vote_machine_translate") or 0)
+        machine = votes.isdigit() and int(votes) > 0
         site = row.get("release_site") or ""
         return SubtitleCandidate(
             provider=self.name, provider_subtitle_id=str(row["id"]), download_ref=str(row["id"]),
-            title=" / ".join(filter(None, names)), page_url=SITE_URL,
+            title=" / ".join(names),
+            page_url=f"{SITE_URL}sub/?searchword={urllib.parse.quote(''.join(names[-1:]))}",
             langs=[code for code in dict.fromkeys(langs) if code != "dou"],
             bilingual=True if "dou" in flags else None,
             formats=[f for f in dict.fromkeys(formats) if f],
@@ -123,19 +128,27 @@ class Assrt(Provider):
         """The only subtitle file of an entry, else its whole archive. The
         links are signed and expire, so they are asked for here."""
         try:
-            sub = self._call("/sub/detail", id=ref)["sub"]["subs"][0]
+            subs = self._call("/sub/detail", id=ref)["sub"].get("subs")
         except ProviderError as e:
             if e.status == NO_RESULTS:
-                raise ProviderError(DOWNLOAD_UNAVAILABLE, e.reason, page_url=SITE_URL)
+                raise ProviderError(DOWNLOAD_UNAVAILABLE, e.reason)
             raise
+        sub = subs[0] if subs else {}
         files = _subtitle_files(sub)
-        if len(files) == 1 and files[0].get("url"):
-            url, name = files[0]["url"], files[0]["f"].rsplit("/", 1)[-1]
-        else:
-            url, name = sub.get("url"), sub["filename"]
-        if not url:
-            raise ProviderError(DOWNLOAD_UNAVAILABLE, "no download link", page_url=SITE_URL)
-        return DownloadedFile(name, ok(self.http.get(url, max_bytes=MAX_FILE_BYTES)).content)
+        links = [(sub.get("url"), sub.get("filename"))]
+        # a .sub alone is useless when it is VobSub: its .idx is in the archive
+        if len(files) == 1 and not files[0]["f"].lower().endswith(".sub"):
+            links.insert(0, (files[0].get("url"), files[0]["f"].rsplit("/", 1)[-1]))
+        links = [(url, name) for url, name in links if url]
+        if not links:
+            raise ProviderError(DOWNLOAD_UNAVAILABLE, "no download link")
+        for left, (url, name) in enumerate(links, 1 - len(links)):
+            try:
+                data = ok(self.http.get(url, max_bytes=MAX_FILE_BYTES)).content
+                return DownloadedFile(name or filename_from_headers(None, url), data)
+            except ProviderError:   # the site often fails to take a single file out
+                if not left:
+                    raise
 
     # ---- health ----
 

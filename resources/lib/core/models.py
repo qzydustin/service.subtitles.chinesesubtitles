@@ -86,8 +86,9 @@ class SubtitleCandidate:
     provider_subtitle_id: str
     title: str                                    # release or file name as listed
     download_ref: str = ""                        # stable id or official page URL, never a signed link
-    page_url: str = ""                            # official page a person can open
-    work_title: str = ""                          # the work's title, when the site names it apart
+    page_url: str = ""                            # official page a person can open, never signed
+    work_title: str = ""                          # the work, when the site names it apart
+    work_year: int = None
     langs: list = field(default_factory=list)     # codes of LANGS, or others such as "yue"
     bilingual: bool = None
     formats: list = field(default_factory=list)   # codes of FORMATS
@@ -96,7 +97,6 @@ class SubtitleCandidate:
     season: int = None                            # as the site states it; names are parsed by matching
     episode: int = None
     is_pack: bool = None
-    fps: float = None
     downloads: int = None
     hash_match: bool = False
     machine_translated: bool = None

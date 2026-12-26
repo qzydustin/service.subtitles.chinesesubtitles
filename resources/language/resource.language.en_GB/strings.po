@@ -1,202 +1,456 @@
 msgid ""
 msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: en_GB\n"
+
+msgctxt "#30000"
+msgid "Providers"
+msgstr ""
+
+msgctxt "#30001"
+msgid "Search"
+msgstr ""
+
+msgctxt "#30002"
+msgid "Download"
+msgstr ""
+
+msgctxt "#30003"
+msgid "Network"
+msgstr ""
+
+msgctxt "#30004"
+msgid "Maintenance"
+msgstr ""
+
+msgctxt "#30010"
+msgid "Enabled providers"
+msgstr ""
+
+msgctxt "#30011"
+msgid "Zimuku"
+msgstr ""
+
+msgctxt "#30012"
+msgid "ASSRT (needs a token)"
+msgstr ""
+
+msgctxt "#30013"
+msgid "SubHD"
+msgstr ""
+
+msgctxt "#30014"
+msgid "OpenSubtitles.com"
+msgstr ""
+
+msgctxt "#30020"
+msgid "Order in the results"
+msgstr ""
+
+msgctxt "#30021"
+msgid "First"
+msgstr ""
+
+msgctxt "#30022"
+msgid "Second"
+msgstr ""
+
+msgctxt "#30023"
+msgid "Third"
+msgstr ""
+
+msgctxt "#30024"
+msgid "Fourth"
+msgstr ""
+
+msgctxt "#30030"
+msgid "ASSRT account"
+msgstr ""
+
+msgctxt "#30031"
+msgid "API token"
+msgstr ""
+
+msgctxt "#30032"
+msgid "From your user panel on assrt.net. Kodi stores it unencrypted in the add-on's settings file."
+msgstr ""
+
+msgctxt "#30040"
+msgid "OpenSubtitles.com account"
+msgstr ""
+
+msgctxt "#30043"
+msgid "User name (optional)"
+msgstr ""
+
+msgctxt "#30044"
+msgid "Password (optional)"
+msgstr ""
+
+msgctxt "#30045"
+msgid "Signing in uses your account's download quota. Kodi stores the password unencrypted."
+msgstr ""
 
 msgctxt "#30100"
-msgid "General"
+msgid "Languages"
+msgstr ""
+
+msgctxt "#30101"
+msgid "Simplified Chinese"
+msgstr ""
+
+msgctxt "#30102"
+msgid "Traditional Chinese and Cantonese"
+msgstr ""
+
+msgctxt "#30103"
+msgid "English"
+msgstr ""
+
+msgctxt "#30104"
+msgid "Bilingual only"
+msgstr ""
+
+msgctxt "#30110"
+msgid "Origins"
+msgstr ""
+
+msgctxt "#30111"
+msgid "Official"
+msgstr ""
+
+msgctxt "#30112"
+msgid "Refined reprint"
+msgstr ""
+
+msgctxt "#30113"
+msgid "Original translation"
+msgstr ""
+
+msgctxt "#30114"
+msgid "AI translation"
+msgstr ""
+
+msgctxt "#30115"
+msgid "Machine translation"
+msgstr ""
+
+msgctxt "#30120"
+msgid "Formats"
+msgstr ""
+
+msgctxt "#30121"
+msgid "ASS"
+msgstr ""
+
+msgctxt "#30122"
+msgid "SRT"
+msgstr ""
+
+msgctxt "#30123"
+msgid "SSA"
+msgstr ""
+
+msgctxt "#30124"
+msgid "SUB"
+msgstr ""
+
+msgctxt "#30125"
+msgid "SUP"
+msgstr ""
+
+msgctxt "#30126"
+msgid "VTT"
 msgstr ""
 
 msgctxt "#30200"
-msgid "Subtitle Filters"
+msgid "Season packs"
 msgstr ""
 
-msgctxt "#30250"
-msgid "Source Filters"
+msgctxt "#30201"
+msgid "Save a pack's subtitles for the other episodes too"
 msgstr ""
 
-msgctxt "#30251"
-msgid "Language Filters"
+msgctxt "#30202"
+msgid "Overwrite subtitles that already exist"
 msgstr ""
 
-msgctxt "#30252"
-msgid "Format Filters"
+msgctxt "#30203"
+msgid "Shorten names in the file picker"
+msgstr ""
+
+msgctxt "#30210"
+msgid "Phone-assisted download"
+msgstr ""
+
+msgctxt "#30211"
+msgid "Offer it when an automatic download fails"
+msgstr ""
+
+msgctxt "#30212"
+msgid "Opens a temporary page on your local network while the dialog is shown. You download the file on your phone and pass it to Kodi there."
 msgstr ""
 
 msgctxt "#30300"
-msgid "Proxy"
+msgid "Time limits"
+msgstr ""
+
+msgctxt "#30301"
+msgid "Whole search (seconds)"
+msgstr ""
+
+msgctxt "#30302"
+msgid "Wait for a site (seconds)"
 msgstr ""
 
 msgctxt "#30310"
-msgid "Use Kodi proxy settings"
+msgid "Proxy"
 msgstr ""
 
 msgctxt "#30311"
-msgid "Enable custom proxy"
+msgid "Proxy mode"
 msgstr ""
 
 msgctxt "#30312"
-msgid "Proxy server URL"
+msgid "Kodi's proxy"
 msgstr ""
 
-msgctxt "#30902"
-msgid "Invalid subtitle file, please choose another"
+msgctxt "#30313"
+msgid "No proxy"
 msgstr ""
 
-msgctxt "#30903"
-msgid "Select Work"
+msgctxt "#30314"
+msgid "Custom proxy"
 msgstr ""
 
-msgctxt "#30904"
-msgid "Choose Subtitle"
+msgctxt "#30315"
+msgid "Proxy address, e.g. http://192.168.1.2:7890"
 msgstr ""
 
-msgctxt "#30905"
-msgid "Download failed"
+msgctxt "#30400"
+msgid "Diagnostics"
 msgstr ""
 
-msgctxt "#30906"
-msgid "No subtitle in the archive: %s"
+msgctxt "#30401"
+msgid "Check the providers"
 msgstr ""
 
-msgctxt "#30260"
-msgid "Only show bilingual subtitles"
+msgctxt "#30402"
+msgid "Checks whether one or all providers work, without spending download quota."
 msgstr ""
 
-msgctxt "#30261"
-msgid "Include ASS format"
+msgctxt "#30410"
+msgid "Cache"
 msgstr ""
 
-msgctxt "#30262"
-msgid "Include SRT format"
+msgctxt "#30411"
+msgid "Clear the cache"
 msgstr ""
-
-msgctxt "#30263"
-msgid "Include SSA format"
-msgstr ""
-
-msgctxt "#30264"
-msgid "Include SUB format"
-msgstr ""
-
-msgctxt "#30265"
-msgid "Include SUP format"
-msgstr ""
-
-msgctxt "#30266"
-msgid "Include VTT format"
-msgstr ""
-
-msgctxt "#30270"
-msgid "Include Official translations"
-msgstr ""
-
-msgctxt "#30271"
-msgid "Include Reprint/Remux translations"
-msgstr ""
-
-msgctxt "#30272"
-msgid "Include Original translations"
-msgstr ""
-
-msgctxt "#30273"
-msgid "Include AI-assisted translations"
-msgstr ""
-
-msgctxt "#30274"
-msgid "Include Machine translations"
-msgstr ""
-
-msgctxt "#30280"
-msgid "Include Simplified Chinese"
-msgstr "Include Simplified Chinese"
-
-msgctxt "#30281"
-msgid "Include Traditional Chinese"
-msgstr "Include Traditional Chinese"
-
-msgctxt "#30282"
-msgid "Include English"
-msgstr "Include English"
 
 msgctxt "#30412"
-msgid "Use Kodi's global proxy settings."
+msgid "Forgets remembered works, recent searches and pauses after errors. Saved subtitles stay."
 msgstr ""
 
-msgctxt "#30413"
-msgid "Enable a custom proxy for this add-on."
+msgctxt "#30700"
+msgid "Which one is it?"
 msgstr ""
 
-msgctxt "#30414"
-msgid "Format: protocol://user:pass@host:port"
+msgctxt "#30701"
+msgid "Which file fits this video?"
 msgstr ""
 
-msgctxt "#30420"
-msgid "Show only bilingual subtitles (for example, Chinese plus English)."
+msgctxt "#30702"
+msgid "No subtitles found. Correct the title, year or episode and search again?"
 msgstr ""
 
-msgctxt "#30430"
-msgid "Include official translations from verified sources."
+msgctxt "#30703"
+msgid "The archive holds no usable subtitle, only: %s"
 msgstr ""
 
-msgctxt "#30431"
-msgid "Include community reprints or remuxed subtitles."
+msgctxt "#30704"
+msgid "Cache cleared"
 msgstr ""
 
-msgctxt "#30432"
-msgid "Include original fan-made translations."
+msgctxt "#30705"
+msgid "All providers"
 msgstr ""
 
-msgctxt "#30433"
-msgid "Include AI-assisted translations."
+msgctxt "#30706"
+msgid "Checking the providers…"
 msgstr ""
 
-msgctxt "#30434"
-msgid "Include machine-translated subtitles."
+msgctxt "#30707"
+msgid "%s cannot be downloaded automatically: %s. Continue on your phone?"
 msgstr ""
 
-msgctxt "#30440"
-msgid "Show subtitles that include Simplified Chinese."
+msgctxt "#30708"
+msgid "No local network address was found, so a phone cannot connect."
 msgstr ""
 
-msgctxt "#30441"
-msgid "Show subtitles that include Traditional Chinese."
+msgctxt "#30709"
+msgid "Kept existing subtitles of other episodes: %d"
 msgstr ""
 
-msgctxt "#30442"
-msgid "Show subtitles that include English."
+msgctxt "#30710"
+msgid "The video has changed, so this subtitle was not loaded."
 msgstr ""
 
-msgctxt "#30450"
-msgid "Show subtitles in ASS format."
+msgctxt "#30711"
+msgid "Length does not match"
 msgstr ""
 
-msgctxt "#30451"
-msgid "Show subtitles in SRT format."
+msgctxt "#30712"
+msgid "The last line of this subtitle is at %s, but the video runs %s. It may be for another version. Use it anyway?"
 msgstr ""
 
-msgctxt "#30452"
-msgid "Show subtitles in SSA format."
+msgctxt "#30720"
+msgid "Correct the details"
 msgstr ""
 
-msgctxt "#30453"
-msgid "Show subtitles in SUB format."
+msgctxt "#30721"
+msgid "Movie"
 msgstr ""
 
-msgctxt "#30454"
-msgid "Show subtitles in SUP format."
+msgctxt "#30722"
+msgid "TV series"
 msgstr ""
 
-msgctxt "#30455"
-msgid "Show subtitles in VTT format."
+msgctxt "#30723"
+msgid "Unknown"
 msgstr ""
 
-msgctxt "#30320"
-msgid "Display Settings"
+msgctxt "#30724"
+msgid "Search"
 msgstr ""
 
-msgctxt "#30321"
-msgid "Cut duplicated part of sub filename"
+msgctxt "#30725"
+msgid "Title"
 msgstr ""
 
-msgctxt "#30421"
-msgid "When selecting from multiple subtitles, hide the common prefix to avoid scrolling"
+msgctxt "#30726"
+msgid "Kind"
+msgstr ""
+
+msgctxt "#30727"
+msgid "Year"
+msgstr ""
+
+msgctxt "#30728"
+msgid "Season"
+msgstr ""
+
+msgctxt "#30729"
+msgid "Episode"
+msgstr ""
+
+msgctxt "#30730"
+msgid "Episode counted from season 1"
+msgstr ""
+
+msgctxt "#30731"
+msgid "%s (0 = unknown)"
+msgstr ""
+
+msgctxt "#30740"
+msgid "Phone-assisted download"
+msgstr ""
+
+msgctxt "#30741"
+msgid "Scan the code or open this address on your phone:"
+msgstr ""
+
+msgctxt "#30742"
+msgid "Phone and Kodi must be on the same network."
+msgstr ""
+
+msgctxt "#30743"
+msgid "Waiting for the file…"
+msgstr ""
+
+msgctxt "#30744"
+msgid "Receiving the file…"
+msgstr ""
+
+msgctxt "#30745"
+msgid "Checking the file…"
+msgstr ""
+
+msgctxt "#30746"
+msgid "Time left: {time}"
+msgstr ""
+
+msgctxt "#30747"
+msgid "Press Back to cancel"
+msgstr ""
+
+msgctxt "#30800"
+msgid "OK"
+msgstr ""
+
+msgctxt "#30801"
+msgid "No results"
+msgstr ""
+
+msgctxt "#30802"
+msgid "Disabled"
+msgstr ""
+
+msgctxt "#30803"
+msgid "Not configured"
+msgstr ""
+
+msgctxt "#30804"
+msgid "Account or token refused"
+msgstr ""
+
+msgctxt "#30805"
+msgid "Rate limited"
+msgstr ""
+
+msgctxt "#30806"
+msgid "Network error"
+msgstr ""
+
+msgctxt "#30807"
+msgid "Timed out"
+msgstr ""
+
+msgctxt "#30808"
+msgid "Human check required"
+msgstr ""
+
+msgctxt "#30809"
+msgid "Unexpected reply"
+msgstr ""
+
+msgctxt "#30810"
+msgid "Download unavailable"
+msgstr ""
+
+msgctxt "#30811"
+msgid "Not a subtitle file"
+msgstr ""
+
+msgctxt "#30812"
+msgid "Cancelled"
+msgstr ""
+
+msgctxt "#30820"
+msgid "Search"
+msgstr ""
+
+msgctxt "#30821"
+msgid "Details"
+msgstr ""
+
+msgctxt "#30822"
+msgid "Access"
+msgstr ""
+
+msgctxt "#30823"
+msgid "Download"
+msgstr ""
+
+msgctxt "#30824"
+msgid "Settings"
 msgstr ""

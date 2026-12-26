@@ -29,6 +29,8 @@ def provider(*replies):
     def request(method, url, params=None, auth=None, **kwargs):
         it.calls.append((url, params, auth))
         reply = queue.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
         status, headers, body = reply if isinstance(reply, tuple) else (200, {}, reply)
         content = body if isinstance(body, bytes) else json.dumps(body).encode()
         return Response(status, headers, content, url)
@@ -74,6 +76,11 @@ def test_request_form():
     (MediaContext(media_type=MOVIE, title="Mission: Impossible", year=1996),
      ["Mission Impossible 1996", "Mission Impossible"]),
     (MediaContext(title="Dune"), ["Dune"]),
+    # native names other than Chinese find nothing: a Latin alias, else the Chinese title
+    (MediaContext(media_type=TV, title="鱿鱼游戏", original_title="오징어 게임", season=1, episode=1),
+     ["鱿鱼游戏 S01E01", "鱿鱼游戏 S01"]),
+    (MediaContext(media_type=TV, title="鱿鱼游戏", original_title="오징어 게임", season=1, episode=1,
+                  aliases=["Squid Game"]), ["Squid Game S01E01", "Squid Game S01"]),
     (MediaContext(video_filename="x.mkv"), []),
 ])
 def test_queries(media, expected):
@@ -96,8 +103,10 @@ def test_documented_rows():
     first, second = provider(load("search.json"), NOTHING).search_subtitles(EPISODE, None, [])
     assert first.title == ("老大哥（美版） 第17季第26集 / Big Brother US S17E26 / "
                            "big.brother.us.s17e26.720p.hdtv.x264-bajskorv")
-    assert (first.download_ref, first.page_url) == ("594897", "https://assrt.net/")
-    assert (first.langs, first.bilingual, first.group) == (["kor"], True, "人人影视YYeTs")
+    assert (first.download_ref, first.page_url) == (
+        "594897",
+        "https://assrt.net/sub/?searchword=big.brother.us.s17e26.720p.hdtv.x264-bajskorv")
+    assert (first.langs, first.bilingual, first.group) == ([], True, "人人影视YYeTs")
     assert (first.formats, second.formats) == (["sub"], ["srt"])
     assert (first.season, first.episode, first.is_pack) == (None, None, None)
     assert first.external_ids == []
@@ -109,11 +118,21 @@ def test_languages_from_flags_and_description():
     assert (sub.langs, sub.bilingual) == (["chs", "eng", "cht", "yue"], None)
 
 
+@pytest.mark.parametrize("flags, langs", [
+    (["dou", "jpn"], []), (["dou", "eng"], []), (["jpn"], ["jpn"]),
+    (["dou", "chs", "eng"], ["chs", "eng"]), (["dou", "cht", "jpn"], ["cht", "jpn"])])
+def test_bilingual_without_a_named_chinese_half_is_unknown(flags, langs):
+    sub = one(lang={"langlist": {f"lang{flag}": True for flag in flags}})
+    assert (sub.langs, sub.bilingual) == (langs, True if "dou" in flags else None)
+
+
 def test_missing_optional_fields():
     sub = one(videoname=None, lang=None, release_site="个人", subtype=None)
     assert sub.title == "老大哥（美版） 第17季第26集 / Big Brother US S17E26"
     assert (sub.langs, sub.formats, sub.group) == ([], [], "")
+    assert sub.page_url.startswith("https://assrt.net/sub/?searchword=%E8%80%81%E5%A4%A7%E5%93%A5")
     assert one(videoname="不知道").title == sub.title
+    assert one(filelist=[{"s": "1KB"}, {"f": None}, *files("Show.S04E13.srt")]).episode == 13
 
 
 def test_file_list_says_what_an_archive_holds():
@@ -128,12 +147,14 @@ def test_file_list_says_what_an_archive_holds():
 def test_users_marked_it_machine_translated():
     assert one(vote_machine_translate=3).origins == ["machine"]
     assert one(vote_machine_translate="0").machine_translated is None
+    assert one(vote_machine_translate="unknown").machine_translated is None
 
 
 # ---- statuses ----
 
 @pytest.mark.parametrize("http, status, expected", [
     (400, 20001, AUTH_FAILED), (200, 20001, AUTH_FAILED), (200, 1, AUTH_FAILED),
+    (200, "20001", AUTH_FAILED),
     (509, 30900, RATE_LIMITED), (500, 30000, NETWORK_ERROR), (200, 30002, NETWORK_ERROR),
     (400, 20400, PARSE_ERROR)])
 def test_the_json_status_decides(http, status, expected):
@@ -153,6 +174,8 @@ def test_no_results_statuses(status):
 def test_replies_without_a_status():
     for reply, expected in (((502, {}, b"<html>"), NETWORK_ERROR),
                             ((200, {}, b"<html>"), PARSE_ERROR),
+                            ((200, {}, {"status": None}), PARSE_ERROR),
+                            ((200, {}, {"status": "failed"}), PARSE_ERROR),
                             ((429, {"Retry-After": "9"}, b""), RATE_LIMITED)):
         with pytest.raises(ProviderError) as e:
             provider(reply).search_subtitles(EPISODE, None, [])
@@ -175,6 +198,17 @@ def test_download_of_a_single_file():
     assert "/onthefly/" in url and auth is None  # the token stays with the API
 
 
+def test_a_single_file_that_fails_comes_from_its_archive():
+    it = provider(load("detail.json"), (493, {}, b"<xml/>"), b"Rar!")
+    got = it.download("602333")
+    assert (got.filename, got.data) == ("洛东江大决战.1976.DVD.X264.AAC.HALFCDi.rar", b"Rar!")
+
+
+def test_a_broken_connection_falls_back_to_the_archive():
+    it = provider(load("detail.json"), ProviderError(NETWORK_ERROR), b"Rar!")
+    assert it.download("602333").data == b"Rar!"
+
+
 def test_download_of_an_archive():
     reply = load("detail.json")
     sub = reply["sub"]["subs"][0]
@@ -182,6 +216,24 @@ def test_download_of_an_archive():
     it = provider(reply, b"Rar!")
     assert it.download("602333").filename == "洛东江大决战.1976.DVD.X264.AAC.HALFCDi.rar"
     assert it.calls[1][0] == sub["url"]
+
+
+def test_a_lone_vobsub_file_comes_with_its_archive():
+    reply = load("detail.json")
+    sub, = reply["sub"]["subs"]
+    entry = sub["filelist"][0]
+    sub["filelist"] = [{**entry, "f": "m.idx"}, {**entry, "f": "m.sub"}]
+    it = provider(reply, b"Rar!")
+    assert it.download("602333").filename.endswith(".rar") and it.calls[1][0] == sub["url"]
+
+
+def test_download_with_missing_fields():
+    reply = load("detail.json")
+    del reply["sub"]["subs"][0]["filename"], reply["sub"]["subs"][0]["filelist"]
+    assert provider(reply, b"Rar!").download("602333").filename == "a.rar"
+    with pytest.raises(ProviderError) as e:
+        provider(NOTHING).download("602333")
+    assert e.value.status == DOWNLOAD_UNAVAILABLE
 
 
 def test_download_of_a_removed_entry():

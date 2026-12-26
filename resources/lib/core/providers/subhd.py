@@ -9,15 +9,15 @@ from bs4 import BeautifulSoup
 
 from ..http import MAX_FILE_BYTES, filename_from_headers, ok
 from ..identity import find, page_ids
-from ..matcher import SEASON_RE, YEAR_RE, episode_marker, season_number
+from ..matcher import YEAR_RE, episode_marker, season_of
 from ..models import (CHALLENGE_REQUIRED, DOWNLOAD_UNAVAILABLE, FORMATS, MOVIE, PARSE_ERROR,
-                      RATE_LIMITED, SCOPE_MOVIE, SCOPE_SEASON, TV, DownloadedFile, ProviderError,
-                      SubtitleCandidate, WorkCandidate, languages_in)
+                      RATE_LIMITED, SCOPE_MOVIE, SCOPE_SEASON, TV, DownloadedFile, MediaContext,
+                      ProviderError, SubtitleCandidate, WorkCandidate, languages_in)
 from .base import Capabilities, Provider
 
 BASE_URL = "https://subhd.tv"
 MAX_PAGES = 3
-MAX_QUERIES = 2
+MAX_TITLES = 2
 # Chinese origin badge -> code of SOURCES; 其他来源 and 精选推荐 say nothing
 ORIGINS = {"转载精修": "reprint", "官方字幕": "official", "原创翻译": "original",
            "机器翻译": "machine", "AI翻润色": "ai"}
@@ -31,24 +31,34 @@ _WECHAT_OFFSETS = (8 * 3600, 6 * 3600)
 HEALTH_WORK, HEALTH_SID = "1889243", "Cm0tsS"    # Interstellar
 
 
-def _season(title):
-    m = SEASON_RE.search(title)
-    return (season_number(m.group(1) or m.group(2)) or None) if m else None
+def _season_mark(number):
+    """第N季 as the site writes it: 4 -> 第四季, 12 -> 第十二季."""
+    if number > 99:              # a season named by its year
+        return f"第{number}季"
+    tens, ones = divmod(number, 10)
+    digits = ["", *"一二三四五六七八九"]
+    return f"第{digits[tens] if tens > 1 else ''}{'十' if tens else ''}{digits[ones]}季"
+
+
+def _is_cloudflare(resp):
+    """Cloudflare's own interstitial; ordinary pages mention cdn-cgi too."""
+    return resp.headers.get("cf-mitigated") == "challenge" or "_cf_chl_opt" in resp.text
 
 
 def _gate(page, name):
-    """One of the /down page's inline gate settings ({"required": bool, ...}), or {}."""
+    """One of the /down page's inline gate settings ({"required": bool, ...}), or {}.
+    One that cannot be read counts as open: the final call says what it wants."""
     m = re.search(rf"const {name} = (\{{.*\}});", page)
     try:
         return json.loads(m.group(1)) if m else {}
     except ValueError:
-        raise ProviderError(PARSE_ERROR, "unknown download page")
+        return {"required": False}
 
 
 class SubHD(Provider):
     name = "subhd"
     label = "SubHD"
-    capabilities = Capabilities(works=True, id_namespaces=("douban",), interactive_download=True)
+    capabilities = Capabilities(works=True, id_namespaces=("douban",))
     http_interval = 0.5
 
     def __init__(self, *args, **kwargs):
@@ -57,8 +67,7 @@ class SubHD(Provider):
 
     def _get(self, path, **kwargs):
         resp = self.http.get(urllib.parse.urljoin(BASE_URL, path), **kwargs)
-        # Cloudflare's own interstitial; ordinary pages mention cdn-cgi too
-        if resp.headers.get("cf-mitigated") == "challenge" or "_cf_chl_opt" in resp.text:
+        if _is_cloudflare(resp):
             raise ProviderError(CHALLENGE_REQUIRED, "Cloudflare", page_url=resp.url)
         return resp
 
@@ -70,36 +79,51 @@ class SubHD(Provider):
             work = self._work(douban.value)
             if work:
                 return [work]
-        for title in media.titles[:MAX_QUERIES]:
-            works = self._search(title)
-            if works:
-                return works
+        for title in media.titles[:MAX_TITLES]:
+            # with 第N季 the site lists that season alone; not every page is marked so
+            marked = [f"{title} {_season_mark(media.season)}"] if media.season else []
+            for keyword in (*marked, title):
+                works = self._search(keyword, media)
+                if self._has_season(works, media):
+                    return works
         return []
 
-    def _search(self, keyword):
+    @staticmethod
+    def _has_season(works, media):
+        """Whether the wanted season, or anything when none is wanted, is listed."""
+        return any(not media.season or w.season in (None, media.season) for w in works)
+
+    def _search(self, keyword, media):
         """Works of the result rows, best match first as the site orders them."""
         works, path = {}, "/search/" + urllib.parse.quote(keyword, safe="")
         for number in range(1, MAX_PAGES + 1):
-            soup = BeautifulSoup(ok(self._get(path)).text, "html.parser")
-            if "搜索结果" not in soup.get_text():
-                raise ProviderError(PARSE_ERROR, "unknown search page")
+            try:
+                soup = BeautifulSoup(ok(self._get(path)).text, "html.parser")
+                if "搜索结果" not in soup.get_text():
+                    raise ProviderError(PARSE_ERROR, "unknown search page")
+            except ProviderError:
+                if self._has_season(works.values(), media):  # the first pages are still good
+                    break
+                raise
             known = len(works)
             # only result rows have posters: the sidebar's rankings are text links
             for poster in soup.select('div.mb-4 a[href^="/d/"] img[alt]'):
                 work_id = poster.find_parent("a")["href"].split("/")[2]
-                works.setdefault(work_id, self._listed(work_id, poster["alt"].strip()))
+                works.setdefault(work_id, self._listed(work_id, poster["alt"].strip(), media))
             following = next((a["href"] for a in soup.select("ul.pagination a[href]")
                               if a["href"].endswith(f"/{number + 1}")), None)
-            if len(works) == known or not following:
+            if not following or (len(works) == known and self._has_season(works.values(), media)):
                 break
             path = following
         return list(works.values())
 
-    def _listed(self, work_id, title):
-        """A row states no type, but only series have seasons."""
-        season = _season(title)
+    def _listed(self, work_id, title, media):
+        """A row states no type, but only series have seasons. For a series
+        a row without 第N季 is the first season, as on its page."""
+        season = season_of(title)
         media_type = TV if season else None
-        return WorkCandidate(self.name, work_id, title, season=season, media_type=media_type,
+        return WorkCandidate(self.name, work_id, title, media_type=media_type,
+                             season=season or (1 if media.media_type == TV else None),
                              external_ids=self._ids(work_id, [], media_type, season))
 
     def _ids(self, work_id, urls, media_type, season):
@@ -128,7 +152,7 @@ class SubHD(Provider):
         year = YEAR_RE.search(title)
         title = YEAR_RE.sub("", title).strip()
         media_type = {"电影": MOVIE, "电视": TV}.get(badge.get_text(strip=True))
-        season = _season(title) if media_type == TV else None
+        season = (season_of(title) or 1) if media_type == TV else None
         names = soup.find(string=re.compile(r"^\s*又名："))
         links = [a["href"] for a in soup.select("h3 a[href]")]     # the two rating boxes
         return WorkCandidate(
@@ -150,6 +174,8 @@ class SubHD(Provider):
     def _rows(self, soup, work):
         """Rows of the list; on series pages bg-light headers name the episode or 合集."""
         block = soup.select_one("div.bg-white.shadow-sm.rounded-3.mb-5")
+        if not block and not soup.select_one('a.link-dark[href^="/a/"]'):
+            return []            # a work without subtitles
         if not block:
             raise ProviderError(PARSE_ERROR, "no subtitle list on the work page")
         subs, episode, pack = [], None, None
@@ -237,7 +263,7 @@ class SubHD(Provider):
         """One POST, never repeated: the /down page is spent by the first."""
         resp = self.http.post(f"{BASE_URL}/api/sub/{action}", json=body,
                               headers={"Referer": referer, "X-Requested-With": "XMLHttpRequest"})
-        if resp.headers.get("cf-mitigated") == "challenge" or "_cf_chl_opt" in resp.text:
+        if _is_cloudflare(resp):
             raise self._challenge(sid, "Cloudflare")
         try:
             data = resp.json()       # refusals may carry an error status and still say why
@@ -249,10 +275,11 @@ class SubHD(Provider):
             raise self._challenge(sid, message or "人机验证")
         if data.get("success") is True and data.get("pass") is not False:
             return data
+        # a text that asks for the check may give the number of downloads as its reason
+        if "验证" in message and not data.get("dailyLimitReached"):
+            raise self._challenge(sid, message)
         if data.get("dailyLimitReached") or _THROTTLED.search(message):
             raise ProviderError(RATE_LIMITED, message)
-        if "验证" in message:
-            raise self._challenge(sid, message)
         self._usable(resp)
         raise ProviderError(DOWNLOAD_UNAVAILABLE, message)
 
@@ -263,7 +290,7 @@ class SubHD(Provider):
                 ("download", lambda: self._open_download(HEALTH_SID))]
 
     def _check_search(self):
-        if not self._search("Interstellar"):
+        if not self._search("Interstellar", MediaContext()):
             raise ProviderError(PARSE_ERROR, "no rows for a known title")
 
     def _check_detail(self):

@@ -2,14 +2,15 @@
 """SubHD provider. The fixtures are excerpts of pages saved on 2026-12-24."""
 import json
 import os
+import urllib.parse
 
 import pytest
 
 from core import identity
 from core.http import Budget, Response
-from core.models import (CHALLENGE_REQUIRED, DOWNLOAD_UNAVAILABLE, MOVIE, OK, PARSE_ERROR,
-                         RATE_LIMITED, SCOPE_MOVIE, SCOPE_SEASON, SCOPE_UNKNOWN, TV, ExternalId,
-                         MediaContext, ProviderError)
+from core.models import (CHALLENGE_REQUIRED, DOWNLOAD_UNAVAILABLE, MOVIE, NETWORK_ERROR, OK,
+                         PARSE_ERROR, RATE_LIMITED, SCOPE_MOVIE, SCOPE_SEASON, SCOPE_UNKNOWN, TV,
+                         ExternalId, MediaContext, ProviderError, WorkCandidate)
 from core.providers import subhd
 from core.providers.subhd import SubHD
 
@@ -55,22 +56,34 @@ def provider(pages):
 # ---- search ----
 
 EMPTY = "<h4>x 的搜索结果 共 0 条</h4>"
+S4 = "/search/Breaking%20Bad%20" + urllib.parse.quote("第四季")
+
+
+def results(*titles, following=None):
+    rows = "".join(f'<div class="mb-4"><a href="/d/{100 + i}"><img alt="{title}"></a></div>'
+                   for i, title in enumerate(titles))
+    more = f'<ul class="pagination"><a href="{following}">next</a></ul>' if following else ""
+    return f"<h4>搜索结果</h4>{rows}{more}"
+
+
+def found(site, media):
+    return [w.title for w in site.discover_works(media, [])]
 
 
 def test_search_collects_works_from_rows_only():
-    # page 2 repeats page 1, so page 3 is not asked for
-    site = provider({"/search/Breaking%20Bad": fixture("search_tv.html"),
+    # page 2 repeats page 1 and season 4 is there, so page 3 is not asked for
+    site = provider({S4: EMPTY, "/search/Breaking%20Bad": fixture("search_tv.html"),
                      "/search/Breaking%20Bad/2": fixture("search_tv.html")})
     works = site.discover_works(EPISODE, [])
     assert [w.provider_work_id for w in works] == \
         ["25779043", "3586996", "2373195", "30372377", "4927382"]    # not 6952149, a sidebar link
-    assert site.http.calls == ["/search/Breaking%20Bad", "/search/Breaking%20Bad/2"]
+    assert site.http.calls == [S4, "/search/Breaking%20Bad", "/search/Breaking%20Bad/2"]
     season4 = works[-1]
     assert (season4.title, season4.season, season4.media_type) == \
         ("绝命毒师 第四季 Breaking Bad", 4, TV)
     assert [(i.namespace, i.value, i.scope) for i in season4.external_ids] == \
         [("douban", "4927382", SCOPE_SEASON)]
-    assert (works[0].season, works[0].media_type) == (None, None)
+    assert (works[0].season, works[0].media_type) == (1, None)    # no 第N季 on the row
 
 
 def test_search_stops_after_three_pages():
@@ -80,6 +93,60 @@ def test_search_stops_after_three_pages():
     site = provider({"/search/a": page(1), **{f"/search/a/{n}": page(n) for n in range(2, 6)}})
     assert len(site.discover_works(MediaContext(title="a"), [])) == 3
     assert len(site.http.calls) == 3
+
+
+def test_the_season_is_asked_for_first():
+    site = provider({S4: results("绝命毒师 第四季 Breaking Bad")})
+    assert found(site, EPISODE) == ["绝命毒师 第四季 Breaking Bad"]
+    assert site.http.calls == [S4]
+
+
+@pytest.mark.parametrize("number, mark", [
+    (1, "第一季"), (10, "第十季"), (12, "第十二季"), (20, "第二十季"), (35, "第三十五季"),
+    (2019, "第2019季")])
+def test_season_mark(number, mark):
+    assert subhd._season_mark(number) == mark
+
+
+def test_search_goes_on_until_the_season_is_listed():
+    # a page that adds nothing new does not end it
+    site = provider({S4: EMPTY,
+                     "/search/Breaking%20Bad": results("A 第一季", following="/search/x/2"),
+                     "/search/x/2": results("A 第一季", following="/search/x/3"),
+                     "/search/x/3": results("A 第一季", "A 第四季")})
+    assert found(site, EPISODE) == ["A 第一季", "A 第四季"]
+
+
+def test_the_second_title_is_tried_when_the_first_lacks_the_season():
+    media = MediaContext(TV, "a", original_title="b", season=4)
+    mark = "%20" + urllib.parse.quote("第四季")
+    site = provider({"/search/a" + mark: EMPTY, "/search/a": results("A 第一季"),
+                     "/search/b" + mark: results("B 第四季")})
+    assert found(site, media) == ["B 第四季"]
+
+
+def test_a_series_without_a_season_mark_is_its_first_season():
+    title = "鱿鱼游戏 Squid Game"
+    page = fixture("work_tv.html").replace("绝命毒师 第四季 Breaking Bad", title)
+    later = MediaContext(TV, "鱿鱼游戏", season=3, episode=1)
+    first = MediaContext(TV, "鱿鱼游戏", season=1, episode=1)
+    base = "/search/" + urllib.parse.quote("鱿鱼游戏")
+    pages = {base + "%20" + urllib.parse.quote(mark): EMPTY for mark in ("第一季", "第三季")}
+    pages.update({base: results(title), "/d/100": page})
+    assert found(provider(pages), later) == []
+    work, = provider(pages).discover_works(first, [])
+    assert (work.season, provider(pages).verify_work(work).season) == (1, 1)
+
+
+@pytest.mark.parametrize("second", [(503, ""), "<p>maintenance</p>"])
+def test_a_failing_later_page_keeps_the_first(second):
+    pages = {"/search/a": results("A 第一季", following="/search/a/2"), "/search/a/2": second}
+    assert found(provider(pages), MediaContext(title="a")) == ["A 第一季"]
+    # ... but not when the wanted season was not among them
+    pages["/search/a%20" + urllib.parse.quote("第四季")] = EMPTY
+    with pytest.raises(ProviderError) as e:
+        found(provider(pages), MediaContext(TV, "a", season=4))
+    assert e.value.status in (NETWORK_ERROR, PARSE_ERROR)
 
 
 def test_search_tries_two_titles_at_most():
@@ -143,9 +210,19 @@ def test_movie_page():
 
 
 def test_unknown_douban_id_falls_back_to_the_search():
-    site = provider({"/search/Breaking%20Bad": EMPTY})
+    site = provider({S4: EMPTY, "/search/Breaking%20Bad": EMPTY})
     assert site.discover_works(EPISODE, [ExternalId("douban", "9", SCOPE_SEASON, season=4)]) == []
-    assert site.http.calls == ["/d/9", "/search/Breaking%20Bad"]
+    assert site.http.calls == ["/d/9", S4, "/search/Breaking%20Bad"]
+
+
+def test_work_without_subtitles():
+    head = "<h1>绝命毒师 第四季</h1><div><span>电视</span></div>"
+    work = WorkCandidate("subhd", "1")
+    assert provider({"/d/1": head}).search_subtitles(EPISODE, work, []) == []
+    with pytest.raises(ProviderError) as e:     # rows in an unknown layout are not "none"
+        provider({"/d/1": head + '<a class="link-dark" href="/a/x">x</a>'}).search_subtitles(
+            EPISODE, work, [])
+    assert e.value.status == PARSE_ERROR
 
 
 # ---- download ----
@@ -201,6 +278,18 @@ def test_requested_verification_ends_the_download(down):
     assert "/api/sub/down" not in site.http.calls
 
 
+def test_an_unreadable_gate_leaves_it_to_the_final_call(monkeypatch):
+    down = "const turnstileConfig = {required: true};\nconst wechatConfig = {required: true};"
+    site = flow(down, {"success": False, "turnstileRequired": True})
+    error = failure(site)
+    assert (error.status, error.page_url) == (CHALLENGE_REQUIRED, SITE + "/a/abc")
+    assert site.http.calls[-1] == "/api/sub/down"
+    local_time(monkeypatch, 8)      # the WeChat rule for Chinese time zones still holds
+    site = flow(down)
+    assert failure(site).status == CHALLENGE_REQUIRED
+    assert "/api/sub/down" not in site.http.calls
+
+
 def test_wechat_check_applies_in_chinese_time_zones(monkeypatch):
     local_time(monkeypatch, 8)
     assert failure(flow(gates(wechat={"required": False}))).status == CHALLENGE_REQUIRED
@@ -212,6 +301,7 @@ def test_wechat_check_applies_in_chinese_time_zones(monkeypatch):
     ({"success": False, "wechatRequired": True}, CHALLENGE_REQUIRED),
     ({"success": True, "pass": False, "msg": "下载频率过高，请不要再试"}, RATE_LIMITED),
     ((429, {"success": False, "dailyLimitReached": True, "msg": "请明天再来"}), RATE_LIMITED),
+    ({"success": False, "msg": "该字幕下载次数较多，请完成人机验证"}, CHALLENGE_REQUIRED),
     ({"success": False, "msg": "文件不存在"}, DOWNLOAD_UNAVAILABLE),
     ((403, "Forbidden"), DOWNLOAD_UNAVAILABLE)])
 def test_refused_downloads(reply, status):

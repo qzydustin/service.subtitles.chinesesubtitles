@@ -11,6 +11,7 @@ from core.http import Budget, Response
 from core.identity import make_id
 from core.models import (AUTH_FAILED, DOWNLOAD_UNAVAILABLE, MOVIE, NETWORK_ERROR, OK, PARSE_ERROR,
                          RATE_LIMITED, TV, MediaContext, ProviderError)
+from core.providers import opensubtitles
 from core.providers.opensubtitles import OpenSubtitles
 
 HERE = os.path.join(os.path.dirname(__file__), "fixtures", "opensubtitles")
@@ -37,9 +38,14 @@ def load(name):
         return json.load(f)
 
 
+@pytest.fixture(autouse=True)
+def key(monkeypatch):
+    monkeypatch.setattr(opensubtitles, "API_KEY", "KEY")
+
+
 def provider(*replies, **settings):
     """An instance whose requests get the replies in turn: JSON, or (HTTP status, headers, body)."""
-    it = OpenSubtitles({"api_key": "KEY", **settings}, Budget(30))
+    it = OpenSubtitles(settings, Budget(30))
     it.calls, queue = [], list(replies)
 
     def request(method, url, json=None, auth=None, **kwargs):
@@ -57,9 +63,10 @@ def dumps(body):
 
 
 def asked(media, *ids):
-    it = provider(EMPTY)
+    """The first query sent."""
+    it = provider(EMPTY, EMPTY)
     assert it.search_subtitles(media, None, list(ids)) == []
-    (method, url, _, auth), = it.calls
+    method, url, _, auth = it.calls[0]
     assert method == "GET" and auth == {"Api-Key": "KEY"} and url.startswith(API + "/subtitles?")
     return url.partition("?")[2]
 
@@ -72,7 +79,12 @@ def failure(call):
 
 def test_client_headers():
     assert provider().http._session.headers["User-Agent"] == "ChineseSub v2.0.0"
-    assert not OpenSubtitles.is_configured({"username": "me", "password": "secret"})
+
+
+def test_configured_by_the_shipped_key(monkeypatch):
+    assert OpenSubtitles.is_configured({})
+    monkeypatch.setattr(opensubtitles, "API_KEY", "")
+    assert not OpenSubtitles.is_configured(ACCOUNT)
 
 
 # ---- queries: sorted, lowercase, no leading zeros, no defaults ----
@@ -91,6 +103,10 @@ def test_client_headers():
     (MOVIE_MEDIA, [], f"{LANGS}&query=interstellar&type=movie&year=2014"),
     (EPISODE, [], f"episode_number=13&{LANGS}&query=breaking+bad&season_number=4&type=episode"),
     (MediaContext(video_filename="Some.Film.mkv"), [], f"{LANGS}&query=some.film.mkv"),
+    (MediaContext(title="鱿鱼游戏", original_title="오징어 게임", aliases=["Squid Game"]), [],
+     f"{LANGS}&query=squid+game"),
+    (MediaContext(title="鱿鱼游戏", original_title="오징어 게임"), [],
+     f"{LANGS}&query=%E9%B1%BF%E9%B1%BC%E6%B8%B8%E6%88%8F"),
 ])
 def test_query(media, ids, expected):
     assert asked(media, *ids) == expected
@@ -106,6 +122,26 @@ def test_movie_hash_goes_along():
     media = MediaContext(media_type=MOVIE, title="Interstellar", movie_hash="8e245d9679d31e12")
     assert asked(media, MOVIE_IMDB) == \
         f"imdb_id=816692&{LANGS}&moviehash=8e245d9679d31e12&type=movie"
+
+
+def test_text_search_when_the_id_finds_nothing():
+    it = provider(EMPTY, load("movie.json"))
+    assert len(it.search_subtitles(MOVIE_MEDIA, None, [MOVIE_IMDB])) == 1
+    assert [url.partition("?")[2] for _, url, _, _ in it.calls] == [
+        f"imdb_id=816692&{LANGS}&type=movie", f"{LANGS}&query=interstellar&type=movie&year=2014"]
+    it = provider(EMPTY)        # a text search is not repeated
+    assert it.search_subtitles(MOVIE_MEDIA, None, []) == []
+
+
+def test_a_failing_second_page_keeps_the_first():
+    it = provider({**load("movie.json"), "total_pages": 2}, (503, {}, b""))
+    assert len(it.search_subtitles(MOVIE_MEDIA, None, [MOVIE_IMDB])) == 1
+
+
+def test_missing_fields_do_not_cost_the_page():
+    reply = {**load("movie.json"), "total_pages": None}
+    reply["data"].insert(0, {"attributes": {"language": "zh-CN"}})
+    assert len(provider(reply).search_subtitles(MOVIE_MEDIA, None, [MOVIE_IMDB])) == 1
 
 
 def test_at_most_two_pages():
@@ -127,7 +163,7 @@ def test_movie_excerpt():
     sub, = candidates("movie.json")
     assert (sub.title, sub.download_ref, sub.langs, sub.bilingual) == \
         ("Interstellar", "12620432", ["chs"], None)  # the file's id, not the subtitle's
-    assert (sub.fps, sub.downloads, sub.hash_match, sub.origins) == (23.976, 147, False, [])
+    assert (sub.work_year, sub.downloads, sub.hash_match, sub.origins) == (2014, 147, False, [])
     assert (sub.machine_translated, sub.ai_translated, sub.hearing_impaired) == (False,) * 3
     assert [(i.namespace, i.value, i.scope) for i in sub.external_ids] == \
         [("imdb", "tt0816692", "movie"), ("tmdb", "157336", "movie")]
@@ -135,7 +171,7 @@ def test_movie_excerpt():
 
 def test_episode_ids_keep_their_scopes():
     sub, = candidates("episode.json")
-    assert (sub.season, sub.episode, sub.fps, sub.group) == (1, 5, None, "")
+    assert (sub.season, sub.episode, sub.group) == (1, 5, "")
     assert sub.title.startswith("Desperate Housewives S01E05")
     assert sub.page_url.startswith("https://www.opensubtitles.com/")
     assert [(i.namespace, i.value, i.scope, i.season, i.episode) for i in sub.external_ids] == [
@@ -189,6 +225,12 @@ def test_used_up_quota_tells_when_it_resets():
     assert (e.status, e.reason) == (RATE_LIMITED, message) and 3590 <= e.retry_after <= 3600
 
 
+def test_an_incomplete_reset_time_is_still_a_quota():
+    e = failure(lambda: provider((406, {}, {"message": "quota", "reset_time_utc": "2026-12-26"}))
+                .download("123"))
+    assert (e.status, e.retry_after) == (RATE_LIMITED, None)
+
+
 def test_refused_file():
     e = failure(lambda: provider((406, {}, {"message": "Invalid file_id"})).download("123"))
     assert (e.status, e.reason) == (DOWNLOAD_UNAVAILABLE, "Invalid file_id")
@@ -216,8 +258,15 @@ def test_download_with_an_account_logs_in_once_and_moves_host():
     assert it.calls[2][3] is None
 
 
-def test_credentials_stay_with_opensubtitles():
-    it = provider({**LOGIN, "base_url": "opensubtitles.com.example.org"}, LINK, b"a", **ACCOUNT)
+def test_download_without_a_file_name():
+    link = {key: value for key, value in LINK.items() if key != "file_name"}
+    assert provider(link, b"1").download("1").filename == "a.srt"
+
+
+@pytest.mark.parametrize("host", ["opensubtitles.com.example.org",
+                                  "example.org/x.opensubtitles.com"])
+def test_credentials_stay_with_opensubtitles(host):
+    it = provider({**LOGIN, "base_url": host}, LINK, b"a", **ACCOUNT)
     it.download("1")
     assert it.calls[1][1] == API + "/download"
 
@@ -238,16 +287,18 @@ def test_health_spends_no_download():
 # ---- live ----
 
 @pytest.fixture
-def live():
+def live(monkeypatch):
     key = os.environ.get("CHINESESUB_OPENSUBTITLES_API_KEY")
     if not key:
         pytest.skip("BLOCKED: no key")
-    return OpenSubtitles({"api_key": key}, Budget(40))
+    monkeypatch.setattr(opensubtitles, "API_KEY", key)
+    return OpenSubtitles({}, Budget(40))
 
 
 @pytest.mark.live
-def test_live_refusal_without_a_key():
-    it = OpenSubtitles({"api_key": ""}, Budget(20))
+def test_live_refusal_without_a_key(monkeypatch):
+    monkeypatch.setattr(opensubtitles, "API_KEY", "")
+    it = OpenSubtitles({}, Budget(20))
     assert failure(lambda: it.search_subtitles(EPISODE, None, [SERIES_IMDB])).status == AUTH_FAILED
 
 

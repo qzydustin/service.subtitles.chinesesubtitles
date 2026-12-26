@@ -5,9 +5,10 @@ import re
 import urllib.parse
 from dataclasses import replace
 
-from .models import (SCOPE_EPISODE, SCOPE_MOVIE, SCOPE_SEASON, SCOPE_SERIES, SCOPE_UNKNOWN,
-                     TV, ExternalId)
+from .models import (SCOPE_EPISODE, SCOPE_MOVIE, SCOPE_SEASON, SCOPE_UNKNOWN, TV,
+                     ExternalId)
 
+TRUSTED = ("kodi", "user")  # sources that outweigh what a site says
 SHARE_CONFIDENCE = 0.8   # below this an id is kept as evidence but never searched with
 
 _HOSTS = (("imdb.com", "imdb", re.compile(r"/title/(tt\d+)")),
@@ -99,7 +100,7 @@ def shareable(ids, media):
         slots.setdefault(_slot(eid), []).append(eid)
     out = []
     for group in slots.values():
-        trusted = [e for e in group if e.source in ("kodi", "user")] or group
+        trusted = [e for e in group if e.source in TRUSTED] or group
         if len({e.value for e in trusted}) == 1:
             out.append(max(trusted, key=lambda e: e.confidence))
     return out
@@ -109,7 +110,3 @@ def find(ids, namespace, *scopes):
     """First id of a namespace with one of the scopes, or None."""
     return next((e for scope in scopes for e in ids
                  if e.namespace == namespace and e.scope == scope), None)
-
-
-def series_id(ids, namespace):
-    return find(ids, namespace, SCOPE_SERIES)

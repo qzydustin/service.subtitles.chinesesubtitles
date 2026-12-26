@@ -1,374 +1,360 @@
 # -*- coding: utf-8 -*-
-"""Kodi plugin layer: adapts the xbmc runtime to the pure core library."""
-import json
+"""The subtitle window's side: list search results, hand over a download.
+
+Kodi fetches one complete listing per search (CGUIDialogSubtitles runs a
+CSubtitlesJob and assigns its finished items), so results cannot appear one
+provider at a time: they are returned together, grouped by provider.
+"""
 import os
 import shutil
 import sys
+import tempfile
 import urllib.parse
+from datetime import timedelta
 
 import xbmc
-import xbmcaddon
 import xbmcgui
 import xbmcplugin
 import xbmcvfs
 
-_LIB_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _LIB_DIR not in sys.path:
-    sys.path.insert(0, _LIB_DIR)
+from core import archive
+from core.autosave import fanout_names, playback_candidates, rename_map, writable
+from core.handoff import HandoffSession, lan_address
+from core.matcher import VIDEO_EXTS
+from core.models import (AUTH_FAILED, CANCELLED, CHALLENGE_REQUIRED, DISABLED,
+                         DOWNLOAD_UNAVAILABLE, INVALID_FILE, LANGS, NETWORK_ERROR, NO_RESULTS,
+                         NOT_CONFIGURED, OK, RATE_LIMITED, build_label)
+from core.providers.registry import PROVIDERS
+from core.service import Service
 
-from core import service
-from core.archive import shorten_names
-from core.autosave import fanout_names, playback_candidates, rename_map
-from core.filter import apply_filters
-from core.matcher import (FOLDER_SEASON_RE, VIDEO_EXTS, episode_marker, parse_filename,
-                          season_number)
-from core.models import FILTER_GROUPS, LANGS, WorkQuery, build_label, language_meta
-
-__addon__ = xbmcaddon.Addon()
-__scriptid__ = __addon__.getAddonInfo("id")
-__scriptname__ = __addon__.getAddonInfo("name")
-__cwd__ = xbmcvfs.translatePath(__addon__.getAddonInfo("path"))
-__profile__ = xbmcvfs.translatePath(__addon__.getAddonInfo("profile"))
-__temp__ = xbmcvfs.translatePath(os.path.join(__profile__, "temp"))
-__language__ = __addon__.getLocalizedString
+from . import config, handoff_dialog, media
+from .common import ADDON_ID, TEMP, L, choose, jsonrpc, log, notify, status_text
 
 
-def log(message, level=xbmc.LOGINFO):
-    xbmc.log(f"{__scriptname__} :: {message}", level=level)
+def make_service(cancelled):
+    return Service(config.load(), config.cache(), log=log, cancelled=cancelled)
 
 
-# ---- host adapters: what core expects from its runtime ----
+def canceller():
+    """Callable: whether to stop, because Kodi quits or the user has closed
+    the subtitle window (Kodi lets the script run on then). Somebody else
+    may call the add-on without that window, so it must have been open."""
+    window, monitor = "Window.IsActive(subtitlesearch)", xbmc.Monitor()
+    opened = xbmc.getCondVisibility(window)
+    return lambda: monitor.abortRequested() or bool(opened and not xbmc.getCondVisibility(window))
 
-def choose(title, options):
-    """Dialog picker; None when the user cancels."""
-    sel = xbmcgui.Dialog().select(title, options)
-    return None if sel < 0 else sel
 
+# ---- search ----
 
-def extract_archive(path):
-    """(name, url) of every entry of a rar/7z/... archive, folders walked,
-    read through Kodi's vfs add-ons; zip stays in core."""
-    protocol = "rar" if path.lower().endswith(".rar") else "archive"
-
-    def walk(url):
-        dirs, files = xbmcvfs.listdir(url)
-        yield from ((f, f"{url}/{f}") for f in files)
-        for d in dirs:
-            yield from walk(f"{url}/{d}")
-
-    try:
-        return list(walk(f"{protocol}://{urllib.parse.quote_plus(path)}"))
-    except Exception as e:
-        log(f"vfs listing failed for {path}: {e}", xbmc.LOGWARNING)
+def search(text=None):
+    """Subtitles for the playing video, or for a title the user typed."""
+    playing = media.current()
+    wanted = media.from_text(text, playing) if text else playing
+    if not wanted:
         return []
+    cancelled = canceller()
+    service = make_service(cancelled)
+    if any(PROVIDERS[name].capabilities.file_hash for name in service.config.enabled):
+        wanted = media.with_hash(wanted)
+    while True:
+        report = service.search(wanted, choose=choose_work) if wanted.title else None
+        if cancelled():
+            return []
+        if report:
+            report_failures(report)
+            if report.subtitles:
+                return report.subtitles
+        if not xbmcgui.Dialog().yesno(L(30720), L(30702)):
+            return []
+        wanted = media.correct(wanted)
+        if not wanted:
+            return []
 
 
-def clean_temp():
-    """Wipe the addon temp dir so every download starts fresh.
-
-    Never list the folder through xbmcvfs: Kodi caches the listing and
-    then refuses to open any file Python writes there afterwards
-    (CFile::Open fails when the cached listing lacks the file). Deleting
-    one file through xbmcvfs drops that cache entry, hence the marker.
-    """
-    shutil.rmtree(__temp__, ignore_errors=True)
-    os.makedirs(__temp__, exist_ok=True)
-    marker = os.path.join(__temp__, ".cache")
-    open(marker, "wb").close()
-    xbmcvfs.delete(marker)
+def choose_work(works):
+    return choose(L(30700), [
+        w.title + (f" ({w.year})" if w.year and str(w.year) not in w.title else "")
+        + f"  [{PROVIDERS[w.provider].label}]" for w in works])
 
 
-def filter_settings():
-    """Read addon settings into the plain dict core's filter expects
-    (dropping the settings ids' filter_ prefix)."""
-    keys = ["bilingual"] + [f"{g}_{k}" for g, vocab in FILTER_GROUPS.items() for k in vocab]
-    return {k: __addon__.getSetting("filter_" + k) == "true" for k in keys}
+def report_failures(report):
+    """One passing note about providers that failed; the others' results stay."""
+    failed = [f"{PROVIDERS[r.provider].label}: {status_text(r.status)}" for r in report.results
+              if r.status not in (OK, NO_RESULTS, DISABLED, NOT_CONFIGURED, CANCELLED)]
+    if failed:
+        notify("  ".join(failed))
 
 
-# ---- actions ----
-
-GENERIC_FOLDERS = {"movie", "movies", "tv", "tvshows", "shows", "series",
-                   "video", "videos", "media", "download", "downloads", "新建文件夹"}
-
-
-def _hashlike(title):
-    """Release-name residue rather than a title: a hash blob ('bd26e8f2b1ee')
-    plus whatever tag stripping left beside it ('DL', '5') — digits somewhere
-    and no token that reads as a word (3+ letters, or any non-ASCII script)."""
-    return (any(c.isdigit() for c in title)
-            and not any(t.isalpha() and (len(t) > 2 or not t.isascii())
-                        for t in title.split()))
-
-
-def release_query(stem, folder):
-    """WorkQuery for unscraped items: parse the release name; the parent
-    folder (one show per folder, season marker stripped) rescues hash-like
-    or empty filenames."""
-    parsed = parse_filename(stem)
-    title = parsed["title"]
-    if not title or _hashlike(title):
-        folder = folder.strip()
-        season = ""
-        m = FOLDER_SEASON_RE.search(folder)
-        if m:
-            num = season_number(m.group(1) or m.group(2) or m.group(3))
-            season = str(num) if num else ""
-            folder = folder[:m.start()].strip(" .-_")
-        folder_parsed = parse_filename(folder)
-        if folder_parsed["title"] and folder_parsed["title"].lower() not in GENERIC_FOLDERS:
-            return WorkQuery(
-                title=folder_parsed["title"],
-                year=parsed["year"] or folder_parsed["year"],
-                season=parsed["season"] or folder_parsed["season"] or season,
-                episode=parsed["episode"],
-                is_tv=bool(parsed["season"] or parsed["episode"]
-                           or folder_parsed["season"] or season))
-    return WorkQuery(title=title, year=parsed["year"],
-                     season=parsed["season"], episode=parsed["episode"],
-                     is_tv=bool(parsed["season"] or parsed["episode"]))
-
-
-def show_original_title():
-    """The playing show's original title from the Kodi library.
-
-    The episode tag exposes no original show title (only getTVShowTitle),
-    so ask the video library via JSON-RPC; '' when unavailable."""
-    dbid = xbmc.getInfoLabel("VideoPlayer.TvShowDBID")
-    if not dbid or not dbid.isdigit():
-        return ""
-    details = jsonrpc("VideoLibrary.GetTVShowDetails",
-                      {"tvshowid": int(dbid),
-                       "properties": ["originaltitle"]}).get("tvshowdetails", {})
-    return details.get("originaltitle", "").strip()
-
-
-def current_query():
-    """Build a WorkQuery from the playing video's info tag.
-
-    The typed tag API is the single source of truth (int season/episode/year,
-    no localized info-label strings); release-name parsing covers unscraped
-    files. Returns None when no usable item is playing.
-    """
-    player = xbmc.Player()
-    try:
-        tag = player.getVideoInfoTag()
-        path = player.getPlayingFile()
-    except Exception as e:
-        log(f"no playing video metadata: {e}", xbmc.LOGWARNING)
-        return None
-    filename = os.path.basename(path)
-    stem = os.path.splitext(filename)[0]
-    tvshow = tag.getTVShowTitle().strip()
-    display = (tvshow or tag.getTitle()).strip()
-    original = tag.getOriginalTitle().strip()
-    year = str(tag.getYear()) if tag.getYear() else ""
-    # unscraped: no titles at all, or Kodi echoed the release name back as the
-    # title (its label for non-library items) — a dotted release name queried
-    # verbatim finds nothing under token-AND matching
-    if not original and (not display or display == stem):
-        query = release_query(stem, os.path.basename(os.path.dirname(path)))
-        log(f"unscraped item; release-name parse: {query}")
-        return query
-    if tvshow:
-        season, episode = tag.getSeason(), tag.getEpisode()
-        fields = dict(year=year,
-                      season=str(season) if season > 0 else "",
-                      episode=str(episode) if episode > 0 else "",
-                      is_tv=True)
-        original = show_original_title()
-        if original and original != tvshow:
-            # same bilingual precision win as movies: "老友记 Friends" returns
-            # only Friends-related rows, "老友记" drags 7 noise rows along
-            return WorkQuery(title=f"{tvshow} {original}",
-                             alt_titles=[tvshow, original], **fields)
-        return WorkQuery(title=tvshow, **fields)
-    # movies: sites list bilingual titles and match queries by token-AND
-    # (substring level), so "中文 英文" hits exactly and rescues single
-    # common-word titles ("小丑回魂 It" -> the right 4 works, "It" -> 123
-    # junk rows); single-language titles follow as zero-result fallbacks
-    # in the order Chinese (how the sites name works) then original
-    if display and original and display != original:
-        return WorkQuery(title=f"{display} {original}",
-                         alt_titles=[display, original], year=year)
-    return WorkQuery(title=original or display, year=year)
-
-
-def do_search(query):
-    log(f"search query: {query}")
-    work = service.resolve_work(query, log=log,
-                                choose=lambda options: choose(__language__(30903), options))
-    if not work:
-        return
-
-    subtitles = service.search_all(query, work, log=log)
-    log(f"found {len(subtitles)} raw results")
-    if not subtitles:
-        return
-    subtitles = apply_filters(subtitles, filter_settings(), log)
-    list_subtitles(subtitles)
-
-
-def list_subtitles(subtitles):
-    handle = int(sys.argv[1])
-    for s in subtitles:
-        name, flag = language_meta(s.tags)
-        label = f"[{s.tags.provider.upper()}]{build_label(s.tags, filename=s.filename)}"
-        item = xbmcgui.ListItem(label=name, label2=label)
-        item.setArt({"icon": "0", "thumb": flag})
-        item.setProperty("sync", "false")
-        item.setProperty("hearing_imp", "false")
-        url = ("plugin://%s/?action=download&link=%s&provider=%s"
-               % (__scriptid__, urllib.parse.quote(s.link, safe=""), s.tags.provider))
+def list_subtitles(handle, subtitles):
+    for sub in subtitles:
+        english = sub.langs == ["eng"]
+        item = xbmcgui.ListItem(label="English" if english else "Chinese",
+                                label2=f"[{PROVIDERS[sub.provider].label}]{build_label(sub)}")
+        item.setArt({"icon": str(max(0, min(5, round(sub.match_score / 20)))),
+                     "thumb": "en" if english else "zh"})
+        item.setProperty("sync", "true" if sub.hash_match else "false")
+        item.setProperty("hearing_imp", "true" if sub.hearing_impaired else "false")
+        url = f"plugin://{ADDON_ID}/?" + urllib.parse.urlencode({
+            "action": "download", "provider": sub.provider, "ref": sub.download_ref,
+            "title": sub.title, "page": sub.page_url})
         xbmcplugin.addDirectoryItem(handle=handle, url=url, listitem=item, isFolder=False)
 
 
-def jsonrpc(method, params):
-    """One JSON-RPC roundtrip; {} when anything fails."""
+# ---- download ----
+
+def new_folder():
+    """An empty folder whose name was never used before. Until it quits, Kodi
+    remembers by path what a folder and, in vfs.rar, an archive held, and
+    would hand out the previous download's files."""
+    return tempfile.mkdtemp(dir=TEMP)
+
+
+def extract_archive(path):
+    """(name, path) of every file in a rar or 7z archive, names with their
+    folders, read through Kodi's vfs add-ons. What may be a subtitle is
+    copied out, so that core can check it like the content of a zip; the
+    rest keeps its vfs address and is only ever listed.
+
+    The packed sizes are not known beforehand (vfs.libarchive has no Stat),
+    so copying stops one byte past core's limits, which then refuses it."""
+    protocol = "rar" if path.lower().endswith(".rar") else "archive"
+    root = f"{protocol}://{urllib.parse.quote_plus(path)}"
+
+    def walk(folder):
+        dirs, files = xbmcvfs.listdir(f"{root}/{folder}".rstrip("/"))
+        yield from ((folder + f, f"{root}/{folder}{f}") for f in files)
+        for d in dirs:
+            if archive.safe_name(folder + d):
+                yield from walk(f"{folder}{d}/")
+
+    left = archive.MAX_TOTAL_BYTES + 1
+
+    def fetch(number, name, url):
+        nonlocal left
+        # a name nobody could decode segfaults Kodi when handed back to it
+        if number >= archive.MAX_ENTRIES or not archive.safe_name(name) \
+                or not name.lower().endswith(archive.SUBTITLE_EXTS + (".idx",)):
+            return name, url
+        target = os.path.join(folder, str(number))
+        room = min(left, archive.MAX_FILE_BYTES + 1)
+        with xbmcvfs.File(url) as source, open(target, "wb") as out:
+            while room:
+                data = source.readBytes(min(room, 1 << 20))
+                if not data:
+                    break
+                out.write(data)
+                room -= len(data)
+                left -= len(data)
+        return name, target
+
+    folder = path + "_files"
+    os.makedirs(folder)
     try:
-        reply = json.loads(xbmc.executeJSONRPC(json.dumps({
-            "jsonrpc": "2.0", "id": 1, "method": method, "params": params})))
-        return reply.get("result", {})
+        return [fetch(n, *entry) for n, entry in enumerate(walk(""))]
     except Exception as e:
-        log(f"JSON-RPC {method} failed: {e}", xbmc.LOGWARNING)
-        return {}
+        log(f"vfs listing failed: {type(e).__name__}", xbmc.LOGWARNING)
+        return []
+
+
+def download(params):
+    """Path of the subtitle to load, "" when there is none."""
+    shutil.rmtree(TEMP, ignore_errors=True)     # what earlier downloads left
+    os.makedirs(TEMP, exist_ok=True)
+    video, cancelled = media.playing_path(), canceller()
+    label = PROVIDERS[params["provider"]].label
+    result = make_service(cancelled).download(params["provider"], params["ref"], new_folder(),
+                                              extract_archive)
+    if cancelled():
+        return ""
+    page_url = result.page_url or params.get("page", "")
+    if page_url and config.flag("phone_download") and result.status in (
+            CHALLENGE_REQUIRED, RATE_LIMITED, AUTH_FAILED, DOWNLOAD_UNAVAILABLE):
+        reason = status_text(result.status, result.reason)
+        if not xbmcgui.Dialog().yesno(L(30210), L(30707) % (label, reason)):
+            return ""
+        result = from_phone(params.get("title", ""), page_url)
+        if not result:
+            return ""
+    if result.status != OK:
+        if result.status == INVALID_FILE and result.entries:
+            notify(L(30703) % ", ".join(result.entries[:5]))
+        else:
+            notify(f"{label}: {status_text(result.status, result.reason)}")
+        return ""
+    # Kodi saves the subtitle for what plays now, which may be the next episode
+    # after a slow download or a long look at a dialog
+    path = pick_file(result) if media.playing_path() == video else ""
+    if media.playing_path() != video:
+        notify(L(30710))
+        return ""
+    return path
+
+
+def from_phone(title, page_url):
+    """DownloadResult of a file the user fetches on a phone, None without one."""
+    address = lan_address()
+    if not address:
+        notify(L(30708))
+        return None
+    playing = media.current()
+    details = [title]
+    if playing and playing.episode is not None:
+        details.insert(0, f"S{playing.season or 0:02d}E{playing.episode:02d}")
+    session = HandoffSession(address, playing.title if playing else title, details, page_url)
+    strings = {key: L(30740 + n) for n, key in enumerate(
+        ("heading", "scan", "network", "waiting", "receiving", "checking", "remaining", "cancel"))}
+    received = []
+
+    def check(file):
+        result = archive.unpack(file, new_folder(), extract_archive)
+        if result.status != OK:
+            return status_text(result.status, result.reason)
+        received.append(result)
+        return ""
+
+    try:
+        status = handoff_dialog.receive(session, check, strings, TEMP)
+    except OSError as e:
+        log(f"phone download: {type(e).__name__}", xbmc.LOGWARNING)
+        status = NETWORK_ERROR
+    if status not in (OK, CANCELLED):
+        notify(status_text(status))
+    return received[0] if received else None
+
+
+def pick_file(result):
+    """The file to load now; a pack's other episodes are saved on the way."""
+    paths = dict(zip(result.files, result.paths))
+    picked, others = match(result.files)
+    if picked is None and len(result.files) == 1:
+        picked = result.files[0]
+    if picked is None:
+        # nothing maps to the playing video with certainty: the user picks,
+        # and cancelling loads nothing rather than another episode
+        index = choose(L(30701), shown_names(result.files))
+        if index is None:
+            return ""
+        picked = result.files[index]
+    if not length_accepted(paths[picked]):
+        return ""
+    if others:
+        save_others({stem: paths[name] for name, stem in others.items()},
+                    fanout_folder(os.path.dirname(media.playing_path())))
+    return paths[picked]
+
+
+def length_accepted(path):
+    """Whether to load a subtitle whose times do not fit the length of the
+    video, a sign of another cut, another film or half a file."""
+    try:
+        duration = xbmc.Player().getTotalTime()
+    except RuntimeError:        # nothing plays any more
+        return True
+    last = archive.misfit(path, duration)
+    if last is None:
+        return True
+    clock = [str(timedelta(seconds=int(t))) for t in (last, duration)]
+    return xbmcgui.Dialog().yesno(L(30711), L(30712) % tuple(clock))
+
+
+def shown_names(names):
+    return archive.shorten_names(names) if config.flag("short_names") else names
 
 
 def fanout_folder(video_folder):
-    """Where pack/twin copies go, mirroring the player's subtitle storage
-    mode: the custom subtitle folder when chosen (usually because the video
-    folder is read-only), else next to the video. Both places are scanned
-    for external subtitles at playback."""
+    """Where the other episodes' copies go, mirroring the player's subtitle
+    storage mode: the custom subtitle folder when chosen (usually because the
+    video folder is read-only), else next to the video. Both places are
+    scanned for external subtitles at playback."""
     mode = jsonrpc("Settings.GetSettingValue",
                    {"setting": "subtitles.storagemode"}).get("value")
-    if mode == 1:
-        return xbmcvfs.translatePath("special://subtitles")
-    return video_folder
+    return xbmcvfs.translatePath("special://subtitles") if mode == 1 else video_folder
 
 
-def autosave(result):
-    """Fan pack subtitles out to their videos and return the path to load
-    now ('' when no confident pick exists).
+def match(files):
+    """(the file that fits the playing video, {file: video name} of a pack's
+    files for other episodes); (None, {}) when no confident pick exists.
 
-    The returned file itself is NOT copied here: Kodi core stores it under
-    the player's subtitle storage settings, which this addon shouldn't
-    second-guess. Other episodes of a pack are copied here — one file per
-    episode, in the picked file's language variant. When several variants
-    map to the playing video (简/繁/双语 twins), a dialog asks which to
-    load; a single match stays fully automatic.
+    The first one is not copied by us: Kodi stores it under the
+    player's own subtitle settings. When several variants fit the video
+    (简/繁/双语 twins) the user chooses one, and the same variant goes to the
+    other episodes.
     """
-    try:
-        video_path = xbmc.Player().getPlayingFile()
-    except Exception as e:
-        log(f"autosave skipped, nothing playing: {e}", xbmc.LOGWARNING)
-        return ""
-    stem = os.path.splitext(os.path.basename(video_path))[0]
-    video_folder = os.path.dirname(video_path)
-    if not video_folder or not stem:
-        return ""
-    try:
-        _, files = xbmcvfs.listdir(video_folder)
-    except Exception as e:
-        log(f"autosave: list {video_folder} failed: {e}", xbmc.LOGWARNING)
-        return ""
-    siblings = [os.path.splitext(f)[0] for f in files if f.lower().endswith(VIDEO_EXTS)]
-    mapping = rename_map(result.files, stem, siblings, season=episode_marker(stem)[0])
-    settings = filter_settings()
-    preferred = tuple(l for l in LANGS if settings.get(f"lang_{l}")) or LANGS
-    candidates = playback_candidates(mapping, stem, preferred=preferred)
-    picked = candidates[0] if candidates else ""
-    if len(candidates) > 1:
-        # several variants of the playing video: the user decides which to
-        # load (cancel keeps the best-ranked one); the same variant then
-        # fans out to the other episodes below
-        display = (shorten_names(candidates)
-                   if __addon__.getSetting("cutsubfn") == "true" else candidates)
-        sel = choose(__language__(30904), display)
-        if sel is not None:
-            picked = candidates[sel]
+    path = media.playing_path()
+    video_folder, stem = os.path.dirname(path), os.path.splitext(media.file_name(path))[0]
+    if not stem:
+        return None, {}
+    siblings = []
+    if path.split("://")[0] not in media.STREAMS:
+        siblings = [os.path.splitext(f)[0] for f in file_names(video_folder)
+                    if f.lower().endswith(VIDEO_EXTS)]
+    playing = media.current()
+    mapping = rename_map(files, stem, siblings, season=playing and playing.season)
+    preferred = tuple(config.languages()) or LANGS
+    fitting = playback_candidates(mapping, stem, preferred=preferred)
+    if not fitting:
+        return None, {}
+    picked = fitting[0]
+    if len(fitting) > 1:
+        index = choose(L(30701), shown_names(fitting))
+        picked = fitting[index or 0]    # cancelling keeps the best-ranked one
+    if not config.flag("pack_distribute"):
+        return picked, {}
+    return picked, {name: mapping[name] for name in
+                    fanout_names(mapping, picked, video_stem=stem, preferred=preferred)}
 
-    folder = fanout_folder(video_folder)
+
+def file_names(folder):
+    """Names of a folder's files, decoded like that of the playing video."""
+    return [media.file_name(f"{folder}/{name}") for name in xbmcvfs.listdir(folder)[1]]
+
+
+def save_others(sources, folder):
+    """Copy {target stem: source} into the folder, falling back to Kodi's
+    subtitle folder when it is not writable, and leaving files that are
+    already there alone unless the user allows overwriting."""
+    targets = {stem + os.path.splitext(source)[1].lower(): source
+               for stem, source in sources.items()}
     fallback = xbmcvfs.translatePath("special://subtitles")
-
-    def copy_out(path, target):
-        """Copy into the fan-out folder; an unwritable video folder switches
-        the remaining copies to the subtitle storage folder. A vobsub .sub
-        takes its .idx index along."""
-        nonlocal folder
-        dst = folder.rstrip("/") + "/" + target
-        ok = xbmcvfs.copy(path, dst)
-        if not ok and fallback and folder != fallback:
-            folder = fallback
-            dst = folder.rstrip("/") + "/" + target
-            ok = xbmcvfs.copy(path, dst)
-        if not ok:
-            log(f"autosave: copy to {dst} failed", xbmc.LOGWARNING)
+    for place in dict.fromkeys(f for f in (folder, fallback) if f):
+        encode = urllib.parse.quote if place.split("://")[0] in media.WEBDAV else str
+        address = {name: place.rstrip("/\\") + "/" + encode(name) for name in targets}
+        allowed = list(targets)
+        if not config.flag("overwrite_subtitles"):
+            # asked again one by one, since a listing that fails looks empty
+            allowed = [name for name in writable(allowed, file_names(place))
+                       if not xbmcvfs.exists(address[name])]
+            if len(allowed) < len(targets):
+                notify(L(30709) % (len(targets) - len(allowed)))
+        if all(copy(targets[name], address[name]) for name in allowed):
             return
-        log(f"autosave: {os.path.basename(path)} -> {dst}")
-        if os.path.splitext(path)[1].lower() == ".sub":
-            idx_src = os.path.splitext(path)[0] + ".idx"
-            idx_dst = os.path.splitext(dst)[0] + ".idx"
-            if xbmcvfs.exists(idx_src) and xbmcvfs.copy(idx_src, idx_dst):
-                log(f"autosave: {os.path.basename(idx_src)} -> {idx_dst}")
-
-    paths = dict(zip(result.files, result.paths))
-    for name in fanout_names(mapping, picked, video_stem=stem, preferred=preferred):
-        copy_out(paths[name], mapping[name] + os.path.splitext(name)[1].lower())
-    return paths[picked] if picked else ""
 
 
-def do_download(link, provider):
-    clean_temp()
-    log(f"download {provider}: {link}")
-    result = service.download(link, provider, __temp__, log=log, backend=extract_archive)
-    if result.status != "ok":
-        text = (result.reason
-                or result.entries and __language__(30906) % ", ".join(result.entries)
-                or __language__(30902 if result.status == "invalid" else 30905))
-        icon = os.path.join(__cwd__, "resources", "icon.png")
-        xbmcgui.Dialog().notification(__scriptname__, text, icon, 4000)
-        return []
-    picked = autosave(result)
-    if picked:
-        return [picked]
-    if len(result.files) == 1:
-        return [result.paths[0]]
-    # nothing maps to the playing video: let the user pick
-    display = result.display_names if __addon__.getSetting("cutsubfn") == "true" else result.files
-    sel = choose(__language__(30904), display)
-    if sel is None:
-        # cancel falls back to the first entry, mirroring autosave's
-        # cancel-keeps-best: Kodi already committed to loading a subtitle
-        # for this listing pick, so returning nothing would be a dead end
-        sel = 0
-    return [result.paths[min(sel, len(result.paths) - 1)]]
+def copy(source, target):
+    """Copy one subtitle; a VobSub .sub takes its .idx along."""
+    if not xbmcvfs.copy(source, target):
+        log("saving a pack's subtitle failed", xbmc.LOGWARNING)
+        return False
+    index = os.path.splitext(source)[0] + ".idx"
+    if source.lower().endswith(".sub") and xbmcvfs.exists(index):
+        xbmcvfs.copy(index, os.path.splitext(target)[0] + ".idx")
+    return True
 
 
 # ---- entry ----
 
 def run():
-    query = sys.argv[2].lstrip("?") if len(sys.argv) > 2 else ""
-    params = {k: v[0] for k, v in urllib.parse.parse_qs(query, keep_blank_values=True).items()}
-    log(f"handle params: {params}")
-
-    if __addon__.getSetting("proxy_follow_kodi") != "true":
-        proxy = ("" if __addon__.getSetting("proxy_use") != "true"
-                 else __addon__.getSetting("proxy_server"))
-        os.environ["HTTP_PROXY"] = os.environ["HTTPS_PROXY"] = proxy
-
+    handle = int(sys.argv[1])
+    params = dict(urllib.parse.parse_qsl(sys.argv[2].lstrip("?"), keep_blank_values=True))
+    config.migrate()
     action = params.get("action")
-    if action in ("search", "manualsearch"):
-        if "searchstring" in params:
-            query = WorkQuery(title=params["searchstring"])
-        else:
-            query = current_query()
-        if query and query.title:
-            do_search(query)
-    elif action == "download":
-        for path in do_download(params["link"], params.get("provider")):
-            xbmcplugin.addDirectoryItem(
-                handle=int(sys.argv[1]),
-                url=path,
-                listitem=xbmcgui.ListItem(label=path),
-                isFolder=False)
-
-    xbmcplugin.endOfDirectory(int(sys.argv[1]))
+    try:
+        if action in ("search", "manualsearch"):
+            list_subtitles(handle, search(params.get("searchstring")))
+        elif action == "download":
+            path = download(params)
+            if path:
+                xbmcplugin.addDirectoryItem(handle=handle, url=path, isFolder=False,
+                                            listitem=xbmcgui.ListItem(label=path))
+    finally:
+        xbmcplugin.endOfDirectory(handle)

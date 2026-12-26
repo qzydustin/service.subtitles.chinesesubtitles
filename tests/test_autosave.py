@@ -260,6 +260,35 @@ def test_release_tags_are_no_episode_range(name):
     assert rename_map([name, "t.S01E02.ass"], "Show.S01E01", []) == {name: "Show.S01E01"}
 
 
+@pytest.mark.parametrize("folder", ["特典", "番外篇", "番外篇/简体", "Show OVA", "Season 1 Specials",
+                                    "SPs", "[Show][OVA][1080p]", "Season 0"])
+def test_folders_of_specials(folder):
+    subs = ["正片/第05集.ass", f"{folder}/第05集.ass", f"{folder}/第06集.ass"]
+    assert rename_map(subs, "Show.S01E05", ["Show.S01E06"]) == {subs[0]: "Show.S01E05"}
+
+
+@pytest.mark.parametrize("folder", ["[Show][TV+SP]", "Show [01-12+OVA]", "SP.S01",
+                                    "Special.Ops.S01"])
+def test_folders_that_only_mention_specials(folder):
+    subs = [f"{folder}/E05.ass", f"{folder}/E06.ass"]
+    assert rename_map(subs, "Show.S01E05", []) == {subs[0]: "Show.S01E05"}
+
+
+@pytest.mark.parametrize("name", ["庆余年EP%s", "One Piece - 107%s", "Title 第%s集", "SP.S01E0%s"])
+def test_every_episode_form_tells_files_apart(name):
+    five, six = (name % n for n in (("五", "六") if "第" in name else ("5", "6")))
+    assert rename_map([five + ".ass", six + ".ass"], five, [six]) == {
+        five + ".ass": five, six + ".ass": six}
+    assert rename_map([six + ".ass"], five, []) == {}
+
+
+def test_long_pack_without_seasons_is_not_the_playing_later_season():
+    subs = [f"[G] Show - {n:02}.ass" for n in range(1, 51)]
+    assert rename_map(subs, "Show.S02E05", ["Show.S02E06"]) == {}
+    assert rename_map(subs[:24], "Show.S02E05", []) == {subs[4]: "Show.S02E05"}
+    assert rename_map(subs, "Show.S01E05", []) == {subs[4]: "Show.S01E05"}
+
+
 def test_single_subtitle_of_another_episode():
     assert rename_map(["t.S01E05.ass"], "Show.S02E05", []) == {}
     assert rename_map(["t.E05.ass"], "Show.S01E06", []) == {}
@@ -278,3 +307,20 @@ def test_writable_keeps_existing_files():
     existing = {"Show.S01E01.ass", "Cafe\u0301.srt"}
     assert writable(["show.s01e01.ASS", "Show.S01E02.ass", "Caf\u00e9.srt"], existing) == [
         "Show.S01E02.ass"]
+
+
+@pytest.mark.parametrize("playing, other, same", [
+    ("ShowA.S01E01", "ShowB.S01E02", False),
+    ("[G] Foo - 01", "[X] Bar - 02", False),
+    ("Battlestar.Galactica.2003.S01E01", "Battlestar.Galactica.1978.S01E02", False),
+    ("Show.S01E01.Pilot.1080p.WEB-DL-A", "show S01E02 720p HDTV-B", True),
+    ("狂飙.S01E01", "狂飙 第02集", True),
+    ("E01", "E02", True)])
+def test_a_pack_stays_with_its_show(playing, other, same):
+    files = ["S01E01.srt", "S01E02.srt"]
+    mapping = rename_map(files, playing, [playing, other], season=1)
+    assert mapping[files[0]] == playing and (mapping.get(files[1]) == other) is same
+
+
+def test_a_vobsub_pair_needs_both_names_free():
+    assert writable(["a.sub", "b.sub", "c.srt"], ["A.idx", "c.idx"]) == ["b.sub", "c.srt"]

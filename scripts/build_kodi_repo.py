@@ -122,7 +122,7 @@ def write_index_html():
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ChineseSub</title>
-  <meta name="description" content="Kodi 中文字幕插件 ChineseSub：从 SubHD 和 Zimuku 搜索下载字幕。">
+  <meta name="description" content="Kodi 中文字幕插件 ChineseSub：同时搜索 Zimuku、ASSRT、SubHD 和 OpenSubtitles.com。">
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {

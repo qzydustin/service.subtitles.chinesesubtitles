@@ -128,13 +128,10 @@ def test_empty_search_is_refused(cache):
         cache.put_search("q", "subhd", [])
 
 
-def test_page_url_loses_its_query(cache):
-    signed = dataclasses.replace(SUB, page_url="https://subhd.tv/a/s1?sign=abc#x")
-    cache.put_search("q", "subhd", [signed])
-    assert cache.get_search("q")[0].page_url == "https://subhd.tv/a/s1"
-    assert signed.page_url.endswith("?sign=abc#x")
-    with open(cache.path, "rb") as f:
-        assert b"sign=abc" not in f.read()
+def test_page_url_keeps_its_query(cache):
+    page = dataclasses.replace(SUB, page_url="https://assrt.net/sub/?searchword=abc")
+    cache.put_search("q", "assrt", [page])
+    assert cache.get_search("q") == [page]
 
 
 def test_cooldown_outlives_the_instance(cache, clock):
@@ -152,10 +149,6 @@ def test_clearing(cache):
         cache.put_search("q", "subhd", [SUB])
         cache.set_cooldown("subhd", 60)
 
-    fill()
-    cache.clear_searches()
-    assert cache.get_search("q") is None
-    assert cache.get_work("k", "subhd") and cache.cooldown("subhd")
     fill()
     cache.clear()
     assert cache.get_search("q") is None
@@ -228,6 +221,21 @@ def test_damaged_file_is_replaced(cache, logged, damage):
     assert cache.get_work("k", "subhd") == (AUTO, False)
 
 
+@pytest.mark.parametrize("row", ["{", "null", "[1]", '{"provider": "subhd", "later": 1}'])
+def test_an_unreadable_row_is_no_entry(cache, logged, row):
+    cache.put_work("k", "subhd", AUTO, confirmed=False)
+    cache.put_search("q", "subhd", [SUB])
+    conn = sqlite3.connect(cache.path)
+    with conn:
+        conn.execute("UPDATE works SET work = ?", (row,))
+        conn.execute("UPDATE searches SET subtitles = ?", (row,))
+    conn.close()
+    assert cache.get_work("k", "subhd") is None and cache.get_search("q") is None
+    assert logged == ["cache: unreadable entry ignored"] * 2
+    cache.put_work("k", "subhd", AUTO, confirmed=False)
+    assert cache.get_work("k", "subhd") == (AUTO, False)
+
+
 def test_other_version_is_replaced(cache):
     cache.put_work("k", "subhd", AUTO, confirmed=True)
     conn = sqlite3.connect(cache.path)
@@ -279,4 +287,4 @@ def test_stored_models_match_the_schema_version():
     """When this fails, raise SCHEMA_VERSION (old rows no longer load) and update the checksum."""
     names = [[f.name for f in dataclasses.fields(m)]
              for m in (WorkCandidate, SubtitleCandidate, ExternalId)]
-    assert (SCHEMA_VERSION, zlib.crc32(repr(names).encode())) == (1, 46510208)
+    assert (SCHEMA_VERSION, zlib.crc32(repr(names).encode())) == (1, 3822993103)

@@ -8,7 +8,7 @@ CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _CN_DIGITS = "".join(CN_NUM)  # charset of a Chinese season count
 _CN_SEASON = rf'第([{_CN_DIGITS}\d]+)\s*季'
-_WORD_SEASON = r'season\s*(\d+)'
+_WORD_SEASON = r'season[\s._]*(\d{1,2})(?!\d)'
 SEASON_RE = re.compile(f'{_CN_SEASON}|{_WORD_SEASON}', re.I)
 _CENTURY = r'(?:19|20)\d{2}'
 YEAR_RE = re.compile(rf'[（(]\s*({_CENTURY})\s*[)）]')
@@ -27,18 +27,20 @@ def season_number(raw):
     return 0
 
 
-def parse_meta(title):
-    """Title -> (season str, year str) as carried by zimuku work titles."""
-    year = season = ""
-    m = YEAR_RE.search(title)
-    if m:
-        year, title = m.group(1), YEAR_RE.sub(" ", title)
-    m = SEASON_RE.search(title)
-    if m:
-        season = str(season_number(m.group(1) or m.group(2)))
-        if season == "0":  # unparsable season counts (garbage, 百 and up) mean none
-            season = ""
-    return season, year
+def season_of(title):
+    """Season stated by a work title, or None."""
+    m = SEASON_RE.search(YEAR_RE.sub(" ", title))
+    return (season_number(m.group(1) or m.group(2)) or None) if m else None
+
+
+def is_latin(text):
+    """Whether a title is written in Latin letters, as release names are."""
+    return all(ord(c) < 0x370 or c in "‘’“”–—…" for c in text) and any(c.isalpha() for c in text)
+
+
+def release_titles(titles):
+    """Titles for sites that search release names: Latin ones first."""
+    return sorted(titles, key=lambda t: not is_latin(t))
 
 
 # ---- filename parsing (fallback for unscraped media) ----
@@ -48,20 +50,31 @@ VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts",
 
 # trailing season marker in folder names: "电锯人 第一季", "Show Season 2", "Show S02"
 FOLDER_SEASON_RE = re.compile(rf'(?:{_CN_SEASON}|{_WORD_SEASON}|S(\d{{1,2}}))\s*$', re.I)
+# ordinal and bare forms, anywhere in a name
+_OTHER_SEASON_RE = re.compile(r'(?<![a-z0-9])s(\d{1,2})(?![a-z0-9])'
+                              r'|(?<!\d)(\d{1,2})(?:st|nd|rd|th)[\s._]+season', re.I)
+# a bare episode number: long-running anime pass 1000, but 1080 is a
+# resolution and 1900 and up may be a year
+_NUMBER = r'(?P<e>\d{1,3}|10[0-79]\d|1[1-8]\d\d)'
 # episode markers, most specific first; (?P<s>) is the season when the form carries one
 EPISODE_RES = tuple(re.compile(p, re.I) for p in (
-    r's(?P<s>\d{1,2})[.\s_]*ep?(?P<e>\d{1,4})(?!\d)',
-    rf'第(?P<s>[{_CN_DIGITS}\d]+)季.*?第\s*(?P<e>\d+)\s*集',
-    r'\bep?(?P<e>\d{1,3})\b',
-    r'第\s*(?P<e>\d{1,4})\s*[集话話回]',
+    r'(?:s|season[\s._]*)(?P<s>\d{1,2})[.\s_]*(?:e|ep[.\s_]*|episode[.\s_]*)(?P<e>\d{1,4})(?!\d)',
+    rf'第(?P<s>[{_CN_DIGITS}\d]+)季.*?第\s*(?P<e>[{_CN_DIGITS}\d]+)\s*[集话話回]',
+    # not the bare word: "Star Wars Episode 1" is a film
+    r'(?<![a-z0-9])(?:e|ep[.\s_]*)(?P<e>\d{1,4})(?:v\d)?(?![a-z0-9])',
+    rf'第\s*(?P<e>[{_CN_DIGITS}\d]{{1,4}})\s*[集话話回]',
     r'(?<![a-z0-9])(?P<s>\d{1,2})x(?P<e>\d{2,3})(?![a-z0-9])',
     # fansub "[Group] Title - 03 [BD]" / "- 03v2": the spaced dash excludes
     # DTS-HD, the lookahead excludes "- 1080p" and "- 5.1"
-    r'(?:^|[\s_])-[\s_]*(?P<e>\d{1,3})(?:v\d)?(?=[\s_\[(]|\.(?!\d)|$)',
-    # fansub "[Group][Title][03][1080p]", "[03v2]", "【03】"; years have four digits
-    r'[\[【](?P<e>\d{1,3})(?:v\d)?(?:\s*end)?[\]】]',
+    rf'(?:^|[\s_])-[\s_]*{_NUMBER}(?:v\d)?(?=[\s_\[(]|\.(?!\d)|$)',
+    # fansub "[Group][Title][03][1080p]", "[03v2]", "【03】"; of two in a row
+    # the first is the title: "[86][05]"
+    rf'[\[【]{_NUMBER}(?:v\d)?(?:[\s_]*end)?[集话話]?[\]】](?![\[【]\d{{1,2}}(?:v\d)?[\]】])',
 ))
 YEAR_TOKEN_RE = re.compile(rf'^{_CENTURY}$')
+_BRACKET_YEAR_RE = re.compile(rf'[(（\[]({_CENTURY})[)）\]]')
+# "[Group] Title"; what follows "[REC] 2 (2009)" is no title
+_GROUP_PREFIX_RE = re.compile(r'^[\[【][^\]】]*[\]】][\s_]*(?=[^\W\d_])')
 
 
 def _episode(name):
@@ -69,9 +82,10 @@ def _episode(name):
     None for a bare episode form, everything None without a marker."""
     for regex in EPISODE_RES:
         m = regex.search(name)
-        if m:
+        if m and (m.group("e").isdigit() or season_number(m.group("e"))):
             season = m.groupdict().get("s")
-            return (season_number(season) if season else None), int(m.group("e")), m.start()
+            return (season_number(season) if season else None,
+                    season_number(m.group("e")), m.start())
     return None, None, None
 
 
@@ -94,33 +108,37 @@ JUNK_TAGS = {
 }
 
 
-# longest tag first so 'webdl' is not half-stripped by 'web'
-RELEASE_JUNK_RE = re.compile("|".join(
-    re.escape(t) for t in sorted(sum(JUNK_TAGS.values(), ()), key=len, reverse=True)), re.I)
+_JUNK = frozenset(sum(JUNK_TAGS.values(), ()))
 
 
 def parse_filename(name):
     """Extract {title, year, season, episode} from a release filename.
 
-    Rules applied in order: the first episode marker (title stops there),
-    the last standalone (19|20)xx token as year (title stops there), then separator
-    '.'/'_'/'-'/' ' -> space and best-effort release-tag stripping (residue
-    like a lone 'DL' can survive in files without year or episode markers).
-    Fields stay empty when nothing parses.
+    Rules applied in order: a leading "[Group]" goes, the first episode
+    marker ends the title, so does a season before it and the last standalone
+    or bracketed (19|20)xx token, the year. Separators '.'/'_'/'-'/' ' become
+    spaces. Whole release tags are dropped, but those that are plain words
+    ("Complete", "Web") only when nothing marked the title's end; residue like
+    a lone 'DL' can survive. Fields stay empty when nothing parses.
     """
     out = {"title": "", "year": "", "season": "", "episode": ""}
     name = (name or "").strip()
     if name.lower().endswith(VIDEO_EXTS):  # only a real extension; "Show.2024" keeps its year
         name = name[:name.rfind(".")]
+    name = _BRACKET_YEAR_RE.sub(r" \1 ", _GROUP_PREFIX_RE.sub("", name))
     if not name:
         return out
 
     season, episode, start = _episode(name)
     if episode is not None:
-        out["season"], out["episode"] = str(season or ""), str(episode)
         name = name[:start]
+        if season is None:  # "Title S2 - 05", "Title 2nd Season - 05"
+            m = FOLDER_SEASON_RE.search(name) or _OTHER_SEASON_RE.search(name)
+            if m and not name[m.end():].strip():
+                season, name = season_number(next(filter(None, m.groups()))), name[:m.start()]
+        out["season"], out["episode"] = str(season or ""), str(episode)
 
-    tokens = re.split(r"[.\-_ ]+", name)
+    tokens = [t for t in re.split(r"[.\-_ ]+", name) if t]
     # the last one, never the first word: "2001.A.Space.Odyssey.1968",
     # "Blade.Runner.2049.2017"; a year still to come belongs to the title
     years = [i for i, token in enumerate(tokens) if i and YEAR_TOKEN_RE.match(token)
@@ -128,7 +146,9 @@ def parse_filename(name):
     if years:
         out["year"] = tokens[years[-1]]
         tokens = tokens[:years[-1]]
-    out["title"] = " ".join(filter(None, (RELEASE_JUNK_RE.sub("", t) for t in tokens))).strip()
+    marked = years or episode is not None
+    out["title"] = " ".join(t for t in tokens if t.strip("[]()").lower() not in _JUNK
+                            or marked and t.isalpha())
     return out
 
 
@@ -144,26 +164,32 @@ class Coverage:
 
 
 _SEASON_SPAN_RES = tuple(re.compile(p, re.I) for p in (
-    r'(?<![a-z0-9])s(\d{1,2})\s*[-~–]\s*s?(\d{1,2})(?![\dpx])',
-    rf'第?([{_CN_DIGITS}\d]+)\s*[-~–至到]\s*第?([{_CN_DIGITS}\d]+)\s*季',
-    r'seasons?\s*(\d{1,2})\s*[-~–]\s*(\d{1,2})',
+    # "S2 - 05" is an episode, so a spaced dash needs the second S
+    r'(?<![a-z0-9])s(\d{1,2})(?:\s*[-~–～]\s*s|[-~–～])(\d{1,2})(?![a-z0-9])',
+    rf'第?([{_CN_DIGITS}\d]+)\s*季?\s*[-~–～至到]\s*第?([{_CN_DIGITS}\d]+)\s*季',
+    r'(?:season[\s._]*(\d{1,2})[-~–～]|seasons[\s._]*(\d{1,2})\s*[-~–～]\s*)(\d{1,2})(?![a-z0-9])',
 ))
 _EPISODE_SPAN_RES = tuple(re.compile(p, re.I) for p in (
-    r's\d{1,2}[.\s_]*ep?(\d{1,3})\s*(?:[-~–]\s*(?:s\d{1,2})?ep?|[-~–]|ep?)(\d{1,3})(?![\dpix])',
-    r'第\s*(\d{1,3})\s*[-~–至到]\s*第?\s*(\d{1,3})\s*[集话話回]',
-    r'[\[【(](\d{1,3})\s*[-~–]\s*(\d{1,3})(?:\s*(?:end|fin|全))?[\]】)]',
-    r'(?<![a-z0-9])ep?(\d{1,3})\s*[-~–]\s*ep?(\d{1,3})(?![\dpix])',
+    # S01E01-E02, E01E02E03, E17.E18, EP01-12; not E01-1080p, E05-10bit or E05-5.1
+    r'(?:(?<![a-z0-9])|s\d{1,2}[\s._]*)ep?(\d{1,3})'
+    r'(?:(?:[\s._]*(?:[-~–～&+][\s._]*)?(?:s\d{1,2}[\s._]*)?ep?|[-~–～&+])(\d{1,3}))+'
+    r'(?:v\d)?(?![a-z0-9]|\.\d\b)',
+    rf'第\s*([{_CN_DIGITS}\d]{{1,4}})\s*[集话話回]?\s*[-~–～&+至到、]'
+    rf'\s*第?\s*([{_CN_DIGITS}\d]{{1,4}})\s*[集话話回]',
+    # [01-12], [01-13END], [01-12+OVA], [01-24 精校合集]; not the date (09-11-2001)
+    r'[\[【(](\d{1,3})\s*[-~–～]\s*(\d{1,3})(?=end|fin|[^a-z0-9.\-])[^\]】)]*[\]】)]',
 ))
-_BARE_SEASON_RE = re.compile(r'(?<![a-z0-9])s(\d{1,2})(?![a-z0-9])', re.I)
-SPECIAL_RE = re.compile(r'(?<![a-z])(?:ova|oad|ona|sp|specials?|ncop|nced)(?=[\s._\-\[\]()]|\d|$)'
-                        r'|特别篇|特別篇|番外|总集篇|總集篇|剧场版|劇場版', re.I)
+_CN_SPECIAL = r'特[别別]篇|特典|番外'
+SPECIAL_RE = re.compile(r'(?<![a-z])(?:ova|oad|sp|special|ncop|nced)s?(?![a-z])'
+                        rf'|{_CN_SPECIAL}|总集篇|總集篇|剧场版|劇場版', re.I)
+_CN_SPECIAL_RE = re.compile(_CN_SPECIAL)
 
 
 def _span(regexes, name):
     for regex in regexes:
         m = regex.search(name)
         if m:
-            first, last = season_number(m.group(1)), season_number(m.group(2))
+            first, last = map(season_number, filter(None, m.groups()))
             if first < last <= first + 200:
                 return tuple(range(first, last + 1))
     return ()
@@ -174,15 +200,17 @@ def coverage(name):
     seasons = _span(_SEASON_SPAN_RES, name)
     episodes = _span(_EPISODE_SPAN_RES, name)
     season, episode = episode_marker(name)
+    # "Special" and "SP" are title words too: S01E05 outranks them
+    special = (_CN_SPECIAL_RE if season else SPECIAL_RE).search(name)
     if not seasons:
         if season is None:
-            m = SEASON_RE.search(name) or _BARE_SEASON_RE.search(name)
-            season = season_number(next(g for g in m.groups() if g)) if m else None
-            season = season or None  # an unparsable numeral states nothing
+            m = SEASON_RE.search(name) or _OTHER_SEASON_RE.search(name)
+            raw = next(filter(None, m.groups())) if m else ""
+            season = season_number(raw) if raw.isdigit() else season_number(raw) or None
         seasons = () if season is None else (season,)
     if not episodes and episode is not None:
         episodes = (episode,)
-    return Coverage(seasons, episodes, bool(SPECIAL_RE.search(name)) or seasons == (0,))
+    return Coverage(seasons, episodes, bool(special) or seasons == (0,))
 
 
 # ---- release properties ----
@@ -206,10 +234,12 @@ _RESOLUTION_RE = re.compile(r'(?<!\d)(\d{3,4})[pi](?![a-z0-9])|(?<![a-z0-9])(4k)
 _EDITION_RE = re.compile(r"(?<![a-z])(extended|unrated|remastered|theatrical|imax|"
                          r"directors?[ ._'’]?s?[ ._]?cut)(?![a-z])|(加长版?|导演剪辑版?)", re.I)
 _GROUP_RE = re.compile(r'-([a-z0-9]{2,20})(?:\[[a-z0-9.]+\])?$', re.I)
+_YEAR_WORD_RE = re.compile(rf'(?<![a-z0-9]){_CENTURY}(?![a-z0-9])', re.I)
 _FANSUB_RE = re.compile(r'^[\[【]([^\]】]{2,40})[\]】]')
 _NOT_GROUPS = {"dl", "rip", "ray", "hd", "ma", "es", "x"}
-_SUB_TAIL_RE = re.compile(r'(?:[._ \-](?:chs|cht|eng|zh|en|sc|tc|cn|gb|big5|简体?|繁体?|英文?|中英|双语|简英|繁英)'
-                          r'(?:[&+._](?:chs|cht|eng|en))*)+$', re.I)
+_SUB_TAIL_RE = re.compile(r'(?:[._ \-](?:chs|cht|eng|zh|en|sc|tc|cn|gb|big5'
+                          r'|简体?|繁体?|英文?|中英|双语|简英|繁英)'
+                          r'(?:[&+._](?:chs|cht|eng|en))*)+(?:[\u4e00-\u9fff]\w*)?$', re.I)
 
 
 def parse_release(name):
@@ -218,11 +248,14 @@ def parse_release(name):
     if stem.lower().endswith(VIDEO_EXTS):
         stem = stem[:stem.rfind(".")]
     stem = _SUB_TAIL_RE.sub("", stem)
-    platform, resolution = _PLATFORM_RE.search(stem), _RESOLUTION_RE.search(stem)
+    # "Mad Max" and "Charlotte's Web" name neither a platform nor a source
+    ends = [m.end() for m in _YEAR_WORD_RE.finditer(stem)]
+    tags = stem[_episode(stem)[2] or (ends[-1] if ends else 0):]
+    platform, resolution = _PLATFORM_RE.search(tags), _RESOLUTION_RE.search(stem)
     group = _GROUP_RE.search(stem) or _FANSUB_RE.search(stem)
     group = group.group(1).lower() if group else ""
     return Release(
-        source=next((key for key, regex in _SOURCE_RES if regex.search(stem)), ""),
+        source=next((key for key, regex in _SOURCE_RES if regex.search(tags)), ""),
         platform=platform.group(1).lower() if platform else "",
         resolution=(resolution.group(1) or "2160") if resolution else "",
         edition=frozenset(re.sub(r"[^a-z\u4e00-\u9fff]", "", m.group(0).lower())

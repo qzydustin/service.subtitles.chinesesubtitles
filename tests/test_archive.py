@@ -278,12 +278,11 @@ def test_damaged_archives_never_raise(tmp_path):
 
 def test_backend_listing(tmp_path):
     listing = [("readme.txt", "rar://p/readme.txt"), ("S1/ep01.srt", "rar://p/S1/ep01.srt"),
-               ("S2/ep01.srt", "rar://p/S2/ep01.srt"), ("__MACOSX/._ep01.srt", "rar://p/m"),
+               ("__MACOSX/._ep01.srt", "rar://p/m"),
                ("../up.srt", "rar://p/../up.srt"),
                ("\udcd6\udcd0.srt", "rar://p/\udcd6\udcd0.srt")]  # as libarchive lists bad bytes
     result = run(tmp_path, "pack.zip", RAR, lambda path: listing)
-    assert result.files == ["S1/ep01.srt", "S2/ep01.srt"]
-    assert result.paths == ["rar://p/S1/ep01.srt", "rar://p/S2/ep01.srt"]
+    assert result.files == [] and result.entries == ["readme.txt", "S1/ep01.srt"]
 
 
 def test_backend_that_copies_files_out_gets_them_checked(tmp_path):
@@ -303,3 +302,79 @@ def test_backend_missing_or_failing(tmp_path):
     assert "rar" in run(tmp_path, "pack.rar", RAR).reason
     assert "rar" in run(tmp_path, "pack.rar", RAR, lambda path: []).reason
     assert run(tmp_path, "pack.rar", RAR, lambda path: 1 / 0).files == []
+
+
+# ---- what older Pythons do not catch, and lengths ----
+
+def test_a_tar_header_of_negative_size_is_refused(tmp_path):
+    info = tarfile.TarInfo("x")
+    info.size = 0
+    head = bytearray(info.tobuf(tarfile.GNU_FORMAT))
+    head[124:136] = b"\xff" * 10 + (0x10000 - 512).to_bytes(2, "big")      # -512, base 256
+    head[156:157] = b"Z"
+    head[148:156] = b" " * 8
+    head[148:156] = b"%06o\0 " % sum(head)
+    result = archive.unpack(DownloadedFile("x.tar", bytes(head) + b"\0" * 1024), str(tmp_path / "t"))
+    assert result.status == INVALID_FILE
+
+
+def test_folders_in_a_tar_count(tmp_path):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for n in range(archive.MAX_ENTRIES + 1):
+            info = tarfile.TarInfo(f"d{n}")
+            info.type = tarfile.DIRTYPE
+            tf.addfile(info)
+    result = archive.unpack(DownloadedFile("x.tar", buf.getvalue()), str(tmp_path / "t"))
+    assert "too many" in result.reason
+
+
+def test_bzip2_inside_a_zip_is_refused(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_BZIP2) as zf:
+        zf.writestr("a.srt", "1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+    result = archive.unpack(DownloadedFile("x.zip", buf.getvalue()), str(tmp_path / "t"))
+    assert result.status == INVALID_FILE and "unsupported method" in result.reason
+
+
+def test_absurdly_long_names_are_ignored():
+    assert archive.safe_name("a" * 500) and archive.safe_name("a" * 501) is None
+
+
+def srt(*seconds):
+    return "\n".join(f"{n}\n{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d},500 --> 09:59:59,000\n字\n"
+                     for n, s in enumerate(seconds, 1))
+
+
+def ass(*seconds):
+    return "[Events]\n" + "\n".join(
+        f"Dialogue: 0,{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}.00,9:59:59.00,Default,,0,0,0,,字"
+        for s in seconds)
+
+
+@pytest.mark.parametrize("make", [srt, ass])
+@pytest.mark.parametrize("last, duration, doubt", [
+    (9820, 10140, None),            # Interstellar and its credits
+    (2454, 10140, 2454),            # a documentary filed under the film
+    (5000, 10140, 5000),            # the first half only
+    (9000, 6000, 9000),             # a longer cut
+    (5000, 0, None)])               # a stream of unknown length
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "gb18030", "utf-16"])
+def test_misfit(tmp_path, make, last, duration, doubt, encoding):
+    path = tmp_path / "a"
+    path.write_bytes(make(*range(last - 60 * 40, last + 1, 40)).encode(encoding))
+    assert archive.misfit(str(path), duration) == doubt
+
+
+def test_misfit_ignores_a_closing_note_and_a_few_signs(tmp_path):
+    path = tmp_path / "a.srt"
+    path.write_text(srt(*range(0, 5000, 50), 7000))
+    assert archive.misfit(str(path), 6000) is None
+    path.write_text(srt(10, 20, 30))
+    assert archive.misfit(str(path), 6000) is None
+    path.write_text(srt(*range(0, 5990, 50), 6001, 6005, 6009))     # the staff's credits
+    assert archive.misfit(str(path), 6000) is None
+    path.write_text(srt(*range(0, 5990, 50), 7000, 7000, 7000))     # one note in three lines
+    assert archive.misfit(str(path), 6000) is None
+    path.write_text("{1}{20}Hi")
+    assert archive.misfit(str(path), 6000) is None

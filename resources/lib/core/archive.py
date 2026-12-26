@@ -21,7 +21,12 @@ MAX_FILE_BYTES = 64 * 1024 * 1024       # a Blu-ray .sup is tens of megabytes
 MAX_TOTAL_BYTES = 256 * 1024 * 1024     # everything read, not only what is kept
 MAX_RATIO = 200                         # text shrinks 5 to 50 times
 MIN_ALLOWANCE = 4 * 1024 * 1024         # the ratio says nothing about tiny archives
+MAX_NAME = 500                          # characters, folders included
 MAX_ARCHIVES = 2                        # the download itself and one level inside it
+
+MIN_CUES = 50
+LATE_CUES = 60                          # seconds a cue may start after the end
+MIN_COVERED = 0.7                       # of the video, before the last cue
 
 HEAD_BYTES = 8192                       # enough to tell what a file is
 SUBTITLE_EXTS = (".srt", ".sub", ".smi", ".ssa", ".ass", ".sup", ".vtt")
@@ -88,10 +93,10 @@ class _Damaged(Exception):
 
 def safe_name(raw):
     """A packed name as a plain relative path, or None when it must be
-    ignored: it points outside, is macOS noise, or holds bytes nobody could
-    decode (lone surrogates, which segfault Kodi when handed to xbmcvfs)."""
+    ignored: it points outside, is macOS noise, is absurdly long (parsing it
+    takes minutes), or holds bytes nobody could decode (lone surrogates, which segfault Kodi when handed to xbmcvfs)."""
     parts = [p for p in raw.replace("\\", "/").split("/") if p != "."]
-    if (not parts[-1:] or not parts[0] or ".." in parts or re.match(r"[a-z]:", parts[0], re.I)
+    if (len(raw) > MAX_NAME or not parts[-1:] or not parts[0] or ".." in parts or re.match(r"[a-z]:", parts[0], re.I)
             or "__MACOSX" in parts or parts[-1].startswith("._")):
         return None
     try:
@@ -112,6 +117,9 @@ def _zip_entries(data):
                 continue
             if info.flag_bits & 0x1:
                 raise _Damaged("the archive is password-protected")
+            # older Pythons unpack bzip2 and LZMA entries without any limit
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise _Damaged("the archive uses an unsupported method")
             # Without the UTF-8 flag zipfile decodes names as cp437
             name = info.filename if info.flag_bits & 0x800 else fix_zip_filename(info.filename)
             with zf.open(info) as stream:
@@ -120,7 +128,11 @@ def _zip_entries(data):
 
 def _tar_entries(data):
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
-        for info in tf:
+        for number, info in enumerate(tf):
+            # folders and unknown types count too: a negative size makes
+            # older Pythons read the same header for ever
+            if number >= MAX_ENTRIES or info.size < 0:
+                raise _LimitExceeded
             if info.isreg():
                 yield info.name, tf.extractfile(info)
 
@@ -171,8 +183,6 @@ class _Unpacker:
         elif os.path.isfile(entry):
             with open(entry, "rb") as stream:
                 self.add(folder + name, stream, depth)
-        elif name.lower().endswith(SUBTITLE_EXTS):  # a VFS address only Kodi can read
-            self.subs[self._free_name(folder + name)] = entry
 
     def _list(self, kind, name, data):
         """(packed name, stream or backend path) of an archive's files."""
@@ -253,9 +263,8 @@ def unpack(downloaded, dest_dir, backend=None):
     `files` are the packed names including folders, with the extension the
     content calls for; `paths` are numbered files in dest_dir, which should
     be empty. rar and 7z go through backend(path) -> [(name, path)], with
-    names relative to the archive's root. A path it returns is either a local
-    file, checked like everything else, or a VFS address that only Kodi can
-    read, which is passed on by its extension.
+    names relative to the archive's root. A local file among them is checked
+    like everything else; any other path is only listed.
     """
     os.makedirs(dest_dir, exist_ok=True)
     before = set(os.listdir(dest_dir))
@@ -274,6 +283,26 @@ def unpack(downloaded, dest_dir, backend=None):
             os.remove(path)
     return DownloadResult(INVALID_FILE, entries=unpacker.entries,
                           reason=unpacker.reason or "no subtitle in the archive")
+
+
+# the start of a cue: "00:01:02,345 -->", "01:02.345 -->", "Dialogue: 0,0:01:02.34,"
+_CUE_RE = re.compile(r"^[ \t]*(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})[,.:]\d+[ \t]*-->"
+                     r"|^Dialogue:[^,\n]*,[ \t]*(\d{1,2}):(\d{1,2}):(\d{1,2})", re.M)
+
+
+def misfit(path, duration):
+    """When the last cues start, in seconds, if a text subtitle and a video
+    of `duration` seconds do not belong together: cues go on after the end of
+    the video, or stop long before it. None when they may fit. Credits have
+    no cues, and a few cues (signs, forced subtitles) say nothing."""
+    with open(path, "rb") as f:
+        found = _CUE_RE.findall(_text(f.read()))
+    times = sorted({int(h or h2 or 0) * 3600 + int(m or m2) * 60 + int(s or s2)
+                    for h, m, s, h2, m2, s2 in found})
+    if len(times) < MIN_CUES or duration <= 0:
+        return None
+    last = times[-3]    # the very last ones may be the translators' notes
+    return times[-1] if not duration * MIN_COVERED <= last <= duration + LATE_CUES else None
 
 
 def shorten_names(names):

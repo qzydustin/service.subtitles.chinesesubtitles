@@ -8,8 +8,8 @@ cache only costs requests: a damaged file is replaced, and when the disk
 fails the cache behaves as empty.
 
 No secrets and no signed URLs in here. Settings are only stored hashed, a
-candidate's download_ref is a stable id or an official page by contract, and
-page_url loses its query on the way in.
+candidate's download_ref and page_url are a stable id and an official page by
+contract.
 """
 import contextlib
 import hashlib
@@ -17,7 +17,6 @@ import json
 import os
 import sqlite3
 import time
-import urllib.parse
 
 from .http import noop_log
 from .models import MOVIE, subtitle_from_dict, to_dict, work_from_dict
@@ -55,11 +54,6 @@ def search_key(media, provider, settings):
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
-def _subtitle_row(sub):
-    page_url = urllib.parse.urlsplit(sub.page_url)._replace(query="", fragment="").geturl()
-    return {**to_dict(sub), "page_url": page_url}
-
-
 class Cache:
     def __init__(self, path, now=time.time, log=noop_log):
         self.path, self.now, self.log = path, now, log
@@ -71,7 +65,8 @@ class Cache:
         rows = self._run(("SELECT work, confirmed FROM works WHERE media_key = ? AND provider = ?"
                           " AND (confirmed OR saved > ?)",
                           (media_key, provider, self.now() - WORK_TTL)))
-        return (work_from_dict(json.loads(rows[0][0])), bool(rows[0][1])) if rows else None
+        work = self._load(work_from_dict, rows)
+        return (work, bool(rows[0][1])) if work else None
 
     def put_work(self, media_key, provider, work, confirmed):
         """Remember a mapping. One the user confirmed never expires and never
@@ -98,7 +93,7 @@ class Cache:
         """List of SubtitleCandidates or None."""
         rows = self._run(("SELECT subtitles FROM searches WHERE key = ? AND expires > ?",
                           (key, self.now())))
-        return [subtitle_from_dict(s) for s in json.loads(rows[0][0])] if rows else None
+        return self._load(lambda found: [subtitle_from_dict(s) for s in found], rows)
 
     def put_search(self, key, provider, subtitles, ttl=1800):
         """Remember a successful answer; failures and empty ones must be asked again."""
@@ -107,7 +102,7 @@ class Cache:
         now = self.now()
         self._run(("DELETE FROM searches WHERE expires <= ?", (now,)),
                   ("INSERT OR REPLACE INTO searches VALUES (?, ?, ?, ?)",
-                   (key, provider, json.dumps([_subtitle_row(s) for s in subtitles]), now + ttl)))
+                   (key, provider, json.dumps([to_dict(s) for s in subtitles]), now + ttl)))
 
     # ---- rate limits ----
 
@@ -126,10 +121,15 @@ class Cache:
         """Empty everything, the user's confirmations included."""
         self._run(*((f"DELETE FROM {table}", ()) for table in ("works", "searches", "cooldowns")))
 
-    def clear_searches(self):
-        self._run(("DELETE FROM searches", ()))
-
     # ---- database ----
+
+    def _load(self, build, rows):
+        """The stored object of the first row, None when there is none or it is unreadable."""
+        try:
+            return build(json.loads(rows[0][0])) if rows else None
+        except (ValueError, TypeError, KeyError):
+            self.log("cache: unreadable entry ignored")
+            return None
 
     def _run(self, *statements):
         """Run (sql, parameters) pairs in one transaction; the rows of the
