@@ -58,7 +58,7 @@ def _gate(page, name):
 class SubHD(Provider):
     name = "subhd"
     label = "SubHD"
-    capabilities = Capabilities(works=True, id_namespaces=("douban",))
+    capabilities = Capabilities(works=True, whole_work=True, id_namespaces=("douban",))
     http_interval = 0.5
 
     def __init__(self, *args, **kwargs):

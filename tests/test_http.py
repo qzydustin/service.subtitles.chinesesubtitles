@@ -11,7 +11,8 @@ import pytest
 
 from core import http
 from core.http import NO_PROXY, Budget, HttpClient, check_url, redact
-from core.models import AUTH_FAILED, NETWORK_ERROR, PARSE_ERROR, TIMEOUT, ProviderError
+from core.models import (AUTH_FAILED, CANCELLED, NETWORK_ERROR, PARSE_ERROR, TIMEOUT,
+                         ProviderError)
 
 SITE = "http://site.example"
 
@@ -141,6 +142,19 @@ def test_a_body_is_repeated_on_the_same_host_only(site):
     assert all(b"SECRET" in seen[3] for seen in site.seen)
 
 
+def test_a_redirected_post_becomes_a_get_without_the_body(site):
+    site.pages[SITE + "/a"] = (302, {"Location": "/b"}, b"")
+    client(site).post(SITE + "/a", json={"x": 1})
+    assert [(seen[0], seen[3]) for seen in site.seen][1] == ("GET", b"")
+
+
+def test_a_few_redirects_in_a_row(site):
+    for n in range(5):
+        site.pages[f"{SITE}/{n}"] = (302, {"Location": f"/{n + 1}"}, b"")
+    site.pages[SITE + "/5"] = (200, {}, b"ok")
+    assert client(site).get(SITE + "/0").content == b"ok"
+
+
 def test_redirect_to_a_local_address_and_loops(site):
     site.pages[SITE + "/a"] = (302, {"Location": "http://127.1/"}, b"")
     site.pages[SITE + "/loop"] = (302, {"Location": "/loop"}, b"")
@@ -178,6 +192,16 @@ def test_a_body_that_breaks_off(site):
     site.pages[SITE + "/a"] = lambda out: out.write(
         b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc")
     assert failure(lambda: client(site).get(SITE + "/a")).status == NETWORK_ERROR
+    assert len(site.seen) == 2
+    # a download spends quota and a login counts, so a POST is never repeated
+    failure(lambda: client(site).post(SITE + "/a", json={}))
+    assert len(site.seen) == 3
+
+
+def test_a_body_packed_twice_is_refused(site):
+    site.pages[SITE + "/a"] = (200, {"Content-Encoding": "gzip, gzip"},
+                               gzip.compress(gzip.compress(b"x")))
+    assert failure(lambda: client(site).get(SITE + "/a")).status == PARSE_ERROR
 
 
 def drip(pause):
@@ -198,3 +222,68 @@ def test_a_slow_server_cannot_outlast_the_budget(site):
     assert failure(lambda: client(site, 0.5).get(SITE + "/drip")).status == TIMEOUT
     assert failure(lambda: client(site, timeout=0.3).get(SITE + "/stall")).status == TIMEOUT
     assert time.monotonic() - start < 2
+
+
+def test_a_silent_server_holds_a_request_no_longer_than_the_budget(site):
+    site.pages[SITE + "/a"] = lambda out: time.sleep(3)
+    start = time.monotonic()
+    assert failure(lambda: client(site, 0.3).get(SITE + "/a")).status == TIMEOUT
+    assert time.monotonic() - start < 1
+
+
+def test_the_client_knows_whether_the_site_ever_answered(site):
+    site.pages[SITE + "/silent"] = lambda out: time.sleep(3)
+    site.pages[SITE + "/error"] = (502, {}, b"")
+    c = client(site, timeout=0.2)
+    assert c.answered is None
+    failure(lambda: c.get(SITE + "/silent"))
+    assert c.answered is False
+    c.get(SITE + "/error")
+    assert c.answered is True
+    failure(lambda: c.get(SITE + "/silent"))
+    assert c.answered is True       # a slow page later on does not make the site silent
+
+
+# ---- budget ----
+
+def test_requests_are_spaced(site):
+    c = client(site, interval=0.3)
+    start = time.monotonic()
+    c.get(SITE)
+    c.get(SITE)
+    assert time.monotonic() - start >= 0.3
+
+
+def test_the_number_of_requests_is_limited(site):
+    c = client(site)
+    c.budget.requests = 1
+    c.get(SITE)
+    assert failure(lambda: c.get(SITE)).status == TIMEOUT and len(site.seen) == 1
+
+
+def test_a_cancelled_task_sends_and_waits_for_nothing(site):
+    c = client(site)
+    c.budget.cancel()
+    assert failure(lambda: c.get(SITE)).status == CANCELLED and not site.seen
+    assert failure(lambda: c.budget.sleep(5)).status == CANCELLED
+
+
+def test_a_deadline_is_only_ever_moved_back():
+    budget = Budget(0)
+    assert failure(budget.check).status == TIMEOUT
+    budget.extend(time.monotonic() + 5)
+    budget.check()
+    budget.extend(time.monotonic())
+    assert budget.remaining() > 4
+
+
+# ---- headers ----
+
+def test_retry_after():
+    assert http.retry_after({"Retry-After": " 90 "}) == 90
+    assert http.retry_after({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}) is None
+    assert http.retry_after({}) is None
+
+
+def test_a_file_name_loses_its_html_entities():
+    assert http.filename_from_headers('attachment; filename="a&amp;b.srt"') == "a&b.srt"

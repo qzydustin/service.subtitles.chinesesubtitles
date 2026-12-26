@@ -123,7 +123,7 @@ def _is_page(resp):
 class Zimuku(Provider):
     name = "zimuku"
     label = "Zimuku"
-    capabilities = Capabilities(works=True)
+    capabilities = Capabilities(works=True, whole_work=True)
     http_interval = 0.5
 
     def __init__(self, *args, **kwargs):

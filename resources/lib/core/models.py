@@ -4,7 +4,7 @@
 Unknown is a value: a field that the source does not state stays None (or
 empty), it is never guessed.
 """
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 
 MOVIE, TV = "movie", "tv"
 
@@ -110,7 +110,8 @@ class SubtitleCandidate:
 
 # One vocabulary for searches, downloads and health checks.
 OK = "ok"
-NO_RESULTS = "no_results"
+NO_RESULTS = "no_results"          # the site answered and has nothing
+UNDECIDED = "undecided"            # several works may be meant; only searches end so
 DISABLED = "disabled"
 NOT_CONFIGURED = "not_configured"
 AUTH_FAILED = "authentication_failed"
@@ -141,9 +142,8 @@ class ProviderResult:
     provider: str
     status: str = OK
     reason: str = ""
-    elapsed: float = 0.0
     work: WorkCandidate = None                      # the work the subtitles belong to
-    choices: list = field(default_factory=list)     # WorkCandidates, when it could not decide
+    choices: list = field(default_factory=list)     # WorkCandidates, best first, when UNDECIDED
     subtitles: list = field(default_factory=list)
     used_ids: set = field(default_factory=set)      # (namespace, value) the search relied on
 
@@ -175,11 +175,7 @@ class HealthStep:
     reason: str = ""
 
 
-# ---- JSON round trip for the cache ----
-
-def to_dict(obj):
-    return asdict(obj)
-
+# ---- back from the cache's JSON ----
 
 def work_from_dict(data):
     return WorkCandidate(**{**data, "external_ids": [ExternalId(**i) for i in data["external_ids"]]})

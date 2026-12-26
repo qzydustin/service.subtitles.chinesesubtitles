@@ -42,6 +42,10 @@ class Budget:
     def cancel(self):
         self._cancelled.set()
 
+    def extend(self, deadline):
+        """Move the deadline (of time.monotonic) back, never forward."""
+        self.deadline = max(self.deadline, deadline)
+
     def remaining(self):
         return self.deadline - time.monotonic()
 
@@ -122,6 +126,7 @@ class HttpClient:
     def __init__(self, budget, headers=None, timeout=10, interval=0.0, log=noop_log,
                  proxy=""):
         self.budget, self.timeout, self.interval, self.log = budget, timeout, interval, log
+        self.answered = None    # whether the site ever sent a response, None before a request
         self._last = 0.0
         self._session = requests.Session()
         self._session.headers.update(BROWSER_HEADERS if headers is None else headers)
@@ -171,11 +176,13 @@ class HttpClient:
         for attempt in (1, 2):
             self.budget.spend()
             self._last = time.monotonic()
+            self.answered = bool(self.answered)
             timeout = max(0.1, min(self.timeout, self.budget.remaining()))
             timeout = min(CONNECT_TIME, timeout), timeout
             try:
                 with self._session.request(method, url, json=json, headers=headers, stream=True,
                                            allow_redirects=False, timeout=timeout) as resp:
+                    self.answered = True
                     return Response(resp.status_code, resp.headers, self._read(resp, max_bytes),
                                     url)
             except (requests.Timeout, ReadTimeoutError):

@@ -11,7 +11,8 @@ import zlib
 import pytest
 
 from core import cache as cache_module
-from core.cache import SCHEMA_VERSION, WORK_TTL, Cache, media_key, search_key
+from core.cache import (DOWNLOAD, SCHEMA_VERSION, SEARCH, WORK_TTL, Cache, media_key,
+                        search_key)
 from core.models import (MOVIE, SCOPE_SEASON, TV, ExternalId, MediaContext, SubtitleCandidate,
                          WorkCandidate)
 
@@ -65,15 +66,16 @@ def test_media_key_without_a_title_keeps_items_apart():
 def test_search_key_covers_the_query_and_hides_the_settings():
     media = MediaContext(TV, "Breaking Bad", year=2008, season=4, episode=1)
     settings = {"token": "s3cret", "timeout": 10}
-    key = search_key(media, "assrt", settings)
-    assert key == search_key(media, "assrt", {"timeout": 10, "token": "s3cret"})
+    key = search_key("assrt", settings, "", media)
+    assert key == search_key("assrt", {"timeout": 10, "token": "s3cret"}, "", media)
     assert len(key) == 64 and "s3cret" not in key
     changed = [dataclasses.replace(media, **change) for change in (
         {"title": "X"}, {"aliases": ["绝命毒师"]}, {"year": 2009}, {"season": 5}, {"episode": 2},
         {"movie_hash": "8e245d9679d31e12"}, {"external_ids": [DOUBAN]})]
-    keys = {key, search_key(media, "zimuku", settings), search_key(media, "assrt", {"token": "b"}),
-            *(search_key(m, "assrt", settings) for m in changed)}
-    assert len(keys) == 10
+    keys = {key, search_key("zimuku", settings, "", media), search_key("assrt", {"token": "b"}, "", media),
+            search_key("assrt", settings, "42", media), search_key("assrt", settings, ""),
+            *(search_key("assrt", settings, "", m) for m in changed)}
+    assert len(keys) == 12
 
 
 # ---- works ----
@@ -83,7 +85,7 @@ def test_automatic_work_expires(cache, clock):
     cache.put_work("k", "subhd", AUTO, confirmed=False)
     assert cache.get_work("k", "subhd") == (AUTO, False)
     assert cache.get_work("k", "zimuku") is None
-    clock.time += WORK_TTL
+    clock.time += 30 * 24 * 3600
     assert cache.get_work("k", "subhd") is None
 
 
@@ -95,64 +97,77 @@ def test_confirmed_work_wins_and_stays(cache, clock):
     assert cache.get_work("k", "subhd") == (CHOSEN, True)
     cache.put_work("k", "subhd", AUTO, confirmed=True)
     assert cache.get_work("k", "subhd") == (AUTO, True)
-    cache.drop_work("k", "subhd")
-    assert cache.get_work("k", "subhd") is None
 
 
-def test_a_correction_forgets_that_providers_searches(cache):
-    def fill():
-        cache.put_search("a", "subhd", [SUB])
-        cache.put_search("b", "zimuku", [SUB])
-
-    fill()
-    cache.put_work("k", "subhd", AUTO, confirmed=False)
+def test_choosing_anew_forgets_the_items_works_and_every_list(cache):
+    cache.put_search("a", [SUB])
+    for item, provider in (("k", "subhd"), ("k", "zimuku"), ("other", "subhd")):
+        cache.put_work(item, provider, CHOSEN, confirmed=True)
+    cache.put_correction("k", {"title": "x"})
     assert cache.get_search("a")
-    cache.put_work("k", "subhd", CHOSEN, confirmed=True)
-    assert cache.get_search("a") is None and cache.get_search("b")
-    fill()
-    cache.drop_work("k", "subhd")
-    assert cache.get_search("a") is None and cache.get_search("b")
+    cache.forget_works("k")
+    assert cache.get_work("k", "subhd") is None and cache.get_work("k", "zimuku") is None
+    assert cache.get_work("other", "subhd") and cache.get_search("a") is None
+    assert cache.get_correction("k")
+
+
+def test_a_correction_is_kept_per_item(cache):
+    assert cache.get_correction("k") is None
+    cache.put_correction("k", {"title": "Wrong"})
+    cache.put_correction("k", {"title": "绝命毒师", "year": None, "season": 4})
+    assert cache.get_correction("k") == {"title": "绝命毒师", "year": None, "season": 4}
+    assert cache.get_correction("other") is None
 
 
 # ---- searches and cooldowns ----
 
 def test_search_round_trip_and_expiry(cache, clock):
-    cache.put_search("q", "subhd", [SUB], ttl=60)
+    cache.put_search("q", [SUB], ttl=60)
     assert cache.get_search("q") == [SUB]
     clock.time += 60
     assert cache.get_search("q") is None
 
 
+def test_expired_lists_are_deleted(cache, clock):
+    cache.put_search("old", [SUB])
+    clock.time += 10 ** 6
+    cache.put_search("new", [SUB])
+    assert cache._run(("SELECT key FROM searches", ())) == [("new",)]
+
+
 def test_empty_search_is_refused(cache):
     with pytest.raises(ValueError):
-        cache.put_search("q", "subhd", [])
+        cache.put_search("q", [])
 
 
 def test_page_url_keeps_its_query(cache):
     page = dataclasses.replace(SUB, page_url="https://assrt.net/sub/?searchword=abc")
-    cache.put_search("q", "assrt", [page])
+    cache.put_search("q", [page])
     assert cache.get_search("q") == [page]
 
 
 def test_cooldown_outlives_the_instance(cache, clock):
-    assert cache.cooldown("assrt") == 0
-    cache.set_cooldown("assrt", 60)
+    assert cache.cooldown("assrt", SEARCH) == 0
+    cache.set_cooldown("assrt", SEARCH, 60)
     clock.time += 20
-    assert Cache(cache.path, now=clock).cooldown("assrt") == 40
+    assert Cache(cache.path, now=clock).cooldown("assrt", SEARCH) == 40
+    assert cache.cooldown("assrt", DOWNLOAD) == cache.cooldown("subhd", SEARCH) == 0
     clock.time += 50
-    assert cache.cooldown("assrt") == 0
+    assert cache.cooldown("assrt", SEARCH) == 0
 
 
 def test_clearing(cache):
     def fill():
         cache.put_work("k", "subhd", CHOSEN, confirmed=True)
-        cache.put_search("q", "subhd", [SUB])
-        cache.set_cooldown("subhd", 60)
+        cache.put_correction("k", {"title": "x"})
+        cache.put_search("q", [SUB])
+        cache.set_cooldown("subhd", SEARCH, 60)
 
     fill()
     cache.clear()
     assert cache.get_search("q") is None
-    assert cache.get_work("k", "subhd") is None and cache.cooldown("subhd") == 0
+    assert cache.get_work("k", "subhd") is None and cache.cooldown("subhd", SEARCH) == 0
+    assert cache.get_correction("k") is None
 
 
 # ---- concurrency ----
@@ -224,14 +239,17 @@ def test_damaged_file_is_replaced(cache, logged, damage):
 @pytest.mark.parametrize("row", ["{", "null", "[1]", '{"provider": "subhd", "later": 1}'])
 def test_an_unreadable_row_is_no_entry(cache, logged, row):
     cache.put_work("k", "subhd", AUTO, confirmed=False)
-    cache.put_search("q", "subhd", [SUB])
+    cache.put_search("q", [SUB])
+    cache.put_correction("k", {"title": "x"})
     conn = sqlite3.connect(cache.path)
     with conn:
         conn.execute("UPDATE works SET work = ?", (row,))
         conn.execute("UPDATE searches SET subtitles = ?", (row,))
+        conn.execute("UPDATE corrections SET correction = '{'")
     conn.close()
     assert cache.get_work("k", "subhd") is None and cache.get_search("q") is None
-    assert logged == ["cache: unreadable entry ignored"] * 2
+    assert cache.get_correction("k") is None
+    assert logged == ["cache: unreadable entry ignored"] * 3
     cache.put_work("k", "subhd", AUTO, confirmed=False)
     assert cache.get_work("k", "subhd") == (AUTO, False)
 
@@ -246,17 +264,17 @@ def test_other_version_is_replaced(cache):
     conn = sqlite3.connect(cache.path)
     tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE sql NOTNULL")}
     conn.close()
-    assert tables == {"works", "searches", "cooldowns"}
+    assert tables == {"works", "corrections", "searches", "cooldowns"}
 
 
 def assert_behaves_as_empty(cache, logged):
     cache.put_work("k", "subhd", AUTO, confirmed=True)
-    cache.put_search("q", "subhd", [SUB])
-    cache.set_cooldown("subhd", 60)
+    cache.put_search("q", [SUB])
+    cache.set_cooldown("subhd", SEARCH, 60)
     cache.clear()
     assert cache.get_work("k", "subhd") is None
     assert cache.get_search("q") is None
-    assert cache.cooldown("subhd") == 0
+    assert cache.cooldown("subhd", SEARCH) == 0
     assert len(logged) == 7
     assert all(m.startswith("cache: not available") and "\n" not in m for m in logged)
     assert not any(os.path.dirname(cache.path) in m for m in logged)
@@ -287,4 +305,4 @@ def test_stored_models_match_the_schema_version():
     """When this fails, raise SCHEMA_VERSION (old rows no longer load) and update the checksum."""
     names = [[f.name for f in dataclasses.fields(m)]
              for m in (WorkCandidate, SubtitleCandidate, ExternalId)]
-    assert (SCHEMA_VERSION, zlib.crc32(repr(names).encode())) == (1, 3822993103)
+    assert (SCHEMA_VERSION, zlib.crc32(repr(names).encode())) == (2, 3822993103)

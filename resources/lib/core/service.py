@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """The use cases: search all providers at once, download one subtitle, check health.
 
-The search runs in rounds:
-1. every provider searches on its own, with the ids that are already certain;
-2. a provider that found nothing or could not decide, and can use an id
-   another one has established since, searches once more with it;
-3. only if a provider still cannot decide is the user asked, once for all.
+A search is one loop over the providers' tasks. Each provider finds a work,
+lists its subtitles and is done; one that searches by text lists at once.
+Whatever a task brings in is shared: it may settle a provider that could not
+decide between works, or make one search of another worth repeating. Only
+when all are at rest and one is still undecided is the user asked, once.
 """
 import threading
 import time
@@ -13,21 +13,23 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 
 from . import archive, identity, matching
-from .cache import media_key, search_key
+from .cache import DOWNLOAD, SEARCH, SILENCE, search_key
 from .http import Budget, noop_log
 from .matcher import coverage, is_latin
-from .models import (CANCELLED, DISABLED, NETWORK_ERROR, NO_RESULTS, NOT_CONFIGURED, OK,
-                     PARSE_ERROR, RATE_LIMITED, TIMEOUT, DownloadResult, HealthStep,
-                     ProviderError, ProviderResult)
+from .models import (DISABLED, NETWORK_ERROR, NO_RESULTS, NOT_CONFIGURED, OK, PARSE_ERROR,
+                     RATE_LIMITED, TIMEOUT, UNDECIDED, DownloadResult, HealthStep, ProviderError,
+                     ProviderResult)
 from .providers.registry import PROVIDERS
 
 VERIFY_WORKS = 3            # work pages one provider may open to tell candidates apart
-MIN_SUPPLEMENT_TIME = 3     # seconds that must be left for a second round
+LIST_TIME = 8               # seconds a provider gets at least for what follows its first step
 DOWNLOAD_TIME = 60
-HEALTH_TIME = 30
+HEALTH_TIME = 40            # a few steps, each of which may run into the HTTP timeout
+POLL = 0.2                  # seconds between two looks at the user's cancelling
 DEFAULT_COOLDOWN = 60       # after a rate limit that states no waiting time
-DOWN_COOLDOWN = 300         # a site that did not answer while others did
+SILENCE_COOLDOWN = 300      # a site that did not answer while others did
 MAX_DOWNLOAD_COOLDOWN = 900  # a daily quota may end sooner: the user can sign in
+CORRECTED = ("title", "media_type", "year", "season")   # what a correction is remembered by
 
 
 @dataclass
@@ -46,338 +48,394 @@ class SearchReport:
     subtitles: list = field(default_factory=list)
     results: list = field(default_factory=list)      # ProviderResult, in display order
 
+    @property
+    def answered(self):
+        """Whether any site could say what it has."""
+        return any(r.status in (OK, NO_RESULTS, UNDECIDED) for r in self.results)
+
+
+class Runner:
+    """Runs provider calls on threads and waits for all of them in one loop.
+
+    A call that outlives its budget, or the user's patience, is left behind;
+    its thread ends by itself at its next request or read.
+    """
+
+    def __init__(self, cancelled, log):
+        self._cancelled, self._log = cancelled, log
+        self._stop = threading.Event()      # shared by every budget
+        self._pool = ThreadPoolExecutor(max_workers=len(PROVIDERS))
+        self._running = {}                  # future -> (name, budget, start)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._pool.shutdown(wait=False)
+
+    def budget(self, seconds):
+        return Budget(seconds, cancelled=self._stop)
+
+    def start(self, name, budget, call, *args):
+        self._running[self._pool.submit(call, *args)] = name, budget, time.monotonic()
+
+    def finished(self):
+        """Yield (name, what the call returned, or a ProviderError) as calls
+        end. More calls may be started meanwhile."""
+        while self._running:
+            wait(self._running, timeout=POLL, return_when=FIRST_COMPLETED)
+            if self._cancelled():
+                self._stop.set()
+            for future, (name, budget, start) in list(self._running.items()):
+                try:
+                    if not future.done():
+                        budget.check()
+                        continue
+                    outcome = future.result()
+                except ProviderError as e:
+                    outcome = e
+                except Exception as e:  # a changed page must not take the others down
+                    self._log(f"{name}: {type(e).__name__}: {e}")
+                    outcome = ProviderError(PARSE_ERROR, type(e).__name__)
+                del self._running[future]
+                self._log(f"{name}: took {time.monotonic() - start:.2f}s")
+                yield name, outcome
+
 
 class Service:
     """`cache` is a cache.Cache; `cancelled` a callable polled while waiting."""
 
     def __init__(self, config, cache, log=noop_log, cancelled=lambda: False):
         self.config, self.cache, self.log, self.cancelled = config, cache, log, cancelled
-        self._asked = None      # the MediaContext as it came in, for cache keys
 
-    def _settings(self, name):
+    def settings(self, name):
         return self.config.providers.get(name, {})
 
-    def _provider(self, name, budget):
-        return PROVIDERS[name](self._settings(name), budget, log=self.log,
+    def configured(self, name):
+        return PROVIDERS[name].is_configured(self.settings(name))
+
+    def provider(self, name, budget):
+        return PROVIDERS[name](self.settings(name), budget, log=self.log,
                                proxy=self.config.proxy)
+
+    def runner(self):
+        return Runner(self.cancelled, self.log)
+
+    def check_cooldown(self, name, kind):
+        seconds = self.cache.cooldown(name, kind)
+        if seconds > 0:
+            raise ProviderError(RATE_LIMITED, f"{int(seconds)}s", retry_after=seconds)
 
     # ---- search ----
 
-    def search(self, media, choose=None):
-        """SearchReport for the media. `choose(works)` asks the user to pick
-        a WorkCandidate and returns its index or None; without it an
-        undecided provider contributes nothing."""
-        self._asked = media
-        key = media_key(media)
-        hits = self._stored_works(key, media)
-        known = {name: work for name, (work, _) in hits.items()}
-        media = replace(media, external_ids=self._pool(media, known.values()))
-        ids = identity.shareable(media.external_ids, media)
+    def search(self, media, item_key, choose=None):
+        """SearchReport for the media. `item_key` is cache.media_key of what
+        is playing, which the answers are remembered for. `choose(works)`
+        asks the user to pick a WorkCandidate and returns its index or None;
+        without it an undecided provider contributes nothing."""
+        with self.runner() as runner:
+            return _Search(self, runner, media, item_key).run(choose)
 
-        results, runnable = {}, []
-        for name in self.config.enabled:
-            if PROVIDERS[name].is_configured(self._settings(name)):
-                runnable.append(name)
-            else:
-                results[name] = ProviderResult(name, NOT_CONFIGURED)
-        left = self.config.search_time
-        start = time.monotonic()
-        results.update(self._round(media, ids, {n: known.get(n) for n in runnable}, left))
-        left -= time.monotonic() - start
+    def correct(self, item_key, media):
+        """Remember what the user says is playing. News makes the works be
+        chosen anew; saying the same again changes nothing."""
+        told = {name: getattr(media, name) for name in CORRECTED}
+        if told != self.cache.get_correction(item_key):
+            self.cache.forget_works(item_key)
+            self.cache.put_correction(item_key, told)
 
-        # what the decided providers know helps the undecided ones
-        media = self._enrich(media, results.values())
-        self._redecide(media, results)
-        ids = identity.shareable(media.external_ids, media)
-        named = media.original_title != self._asked.original_title
-        again = {n: None for n in runnable if self._supplement_helps(n, results[n], ids, named)}
-        if again and left > MIN_SUPPLEMENT_TIME and not self.cancelled():
-            self.log(f"searching again with shared ids: {', '.join(again)}")
-            start = time.monotonic()
-            for name, second in self._round(media, ids, again, left).items():
-                if second.status == OK or not (results[name].subtitles or results[name].choices):
-                    results[name] = second
-            left -= time.monotonic() - start
-            media = self._enrich(media, results.values())
-            self._redecide(media, results)
-
-        # an answer given earlier holds unless it has led nowhere
-        answer = next((work for name, (work, sure) in hits.items() if sure
-                       and results[name].status not in (NO_RESULTS, PARSE_ERROR)), None)
-        confirmed = self._ask(media, results, choose, answer)
-        for name in confirmed:  # at once: the list may fail, the answer stays right
-            self.cache.put_work(key, name, results[name].work, True)
-        # works decided after their provider's round still need their list
-        late = {n: r.work for n, r in results.items() if r.work and r.status == NO_RESULTS
-                and r.choices}
-        if late and not self.cancelled():
-            if confirmed and not answer:  # the user has just spent time on it
-                left = max(left, self.config.search_time / 2)
-            results.update(self._round(media, ids, late, left))
-
-        self._remember_silent(results)
-        for name, result in results.items():
-            if result.status == OK and result.work and name not in confirmed:
-                self.cache.put_work(key, name, result.work, False)
-            elif name in hits and result.status in (NO_RESULTS, PARSE_ERROR):
-                self.cache.drop_work(key, name)  # it led nowhere: decide anew next time
-        subtitles = matching.rank_subtitles(
-            media, [s for r in results.values() for s in r.subtitles],
-            self.config.prefs, self.config.enabled, self.log)
-        return SearchReport(subtitles, [results[n] for n in self.config.enabled])
-
-    def _stored_works(self, key, media):
-        """{name: (work, confirmed)} of earlier searches for this media."""
-        stored = {name: self.cache.get_work(key, name) for name in self.config.enabled}
-        stored = {name: hit for name, hit in stored.items() if hit}
-        if media.source == "user":  # who corrects the media was not helped by them
-            for name in stored:
-                self.cache.drop_work(key, name)
-            return {}
-        # Another film can share the key. The work's title may have been learnt
-        # from another site, so it does not count against it.
-        return {name: hit for name, hit in stored.items() if matching.score_work(
-            replace(media, aliases=[*media.aliases, hit[0].title]), hit[0])}
-
-    def _check_cooldown(self, name):
-        seconds = self.cache.cooldown(name)
-        if seconds > 0:
-            raise ProviderError(RATE_LIMITED, f"{int(seconds)}s", retry_after=seconds)
-        if self.cache.cooldown(f"{name}:down") > 0:
-            raise ProviderError(TIMEOUT, "it did not answer a few minutes ago")
-
-    def _remember_silent(self, results):
-        """Spare the next searches the wait for a site that is down. When
-        nobody answered, the fault is more likely in our own network."""
-        if any(r.status in (OK, NO_RESULTS) for r in results.values()):
-            for name, result in results.items():
-                # not renewed by a search that did not ask
-                if result.status == TIMEOUT and not self.cache.cooldown(f"{name}:down"):
-                    self.cache.set_cooldown(f"{name}:down", DOWN_COOLDOWN)
-
-    @staticmethod
-    def _pool(media, works):
-        """The media's ids plus those of works taken to be it."""
-        found = list(media.external_ids)
-        for work in works:
-            found += [i for i in work.external_ids if i not in found]
-        return found
-
-    def _enrich(self, media, results):
-        """Media with the ids and titles of the works and subtitles found."""
-        works = [r.work for r in results if r.work and r.work.confidence >= matching.ACCEPT]
-        known = self._pool(media, works)
-        pool = list(known)
-        for sub in (s for r in results if not r.work for s in r.subtitles):
-            # found by its text alone it proves nothing; one known id vouches for the others
-            if any(identity.relation(a, b) == "same" for a in known for b in sub.external_ids):
-                pool += [i for i in sub.external_ids if i not in pool]
-        titles = [t for w in works for t in (w.title, *w.aliases)]
-        original = media.original_title
-        if not any(map(is_latin, media.titles)):  # learn the name that release names use
-            original = next((form for t in titles for form in sorted(matching.title_forms(t))
-                             if is_latin(form)), original)
-        aliases = [t for t in (*media.aliases, media.original_title, *titles) if t]
-        return replace(media, external_ids=pool, original_title=original,
-                       aliases=list(dict.fromkeys(aliases)))
-
-    @staticmethod
-    def _redecide(media, results):
-        for result in results.values():
-            if result.choices and not result.work:
-                result.work, result.choices = matching.judge_works(media, result.choices)
-
-    @staticmethod
-    def _supplement_helps(name, result, ids, named):
-        """A second search pays off when the first came to nothing, or went
-        by text only, and another source has an id it can look up; or when a
-        text search found nothing and a Latin title is known by now."""
-        caps = PROVIDERS[name].capabilities
-        fresh = any(i.namespace in caps.id_namespaces and i.source != name
-                    and (i.namespace, i.value) not in result.used_ids for i in ids)
-        by_text = not caps.works and not result.used_ids and result.status == OK
-        nothing = result.status == NO_RESULTS and not result.work
-        return (fresh and (by_text or nothing)) or (named and nothing and not caps.works)
-
-    def _ask(self, media, results, choose, answer):
-        """Settle what is still open by the user's earlier answer, a work, or
-        by asking; returns the names whose work the user confirmed."""
-        open_names = [n for n, r in results.items() if r.choices and not r.work]
-        if not open_names or self.cancelled():
-            return set()
-        if not answer:
-            rows = []
-            for work in (w for n in open_names for w in results[n].choices):
-                if not any(work.provider != row.provider and matching.same_work(work, row)
-                           for row in rows):
-                    rows.append(work)
-            rows.sort(key=lambda w: -w.confidence)
-            index = choose(rows) if choose else None
-            if index is None or not 0 <= index < len(rows):
-                return set()
-            answer = rows[index]
-        confirmed = set()
-        for name in open_names:
-            choices = results[name].choices
-            match = next((w for w in choices if w is answer), None) or \
-                next((w for w in choices if matching.same_work(w, answer)), None)
-            if match:
-                results[name].work = replace(match, confidence=1.0)
-                confirmed.add(name)
-        return confirmed
-
-    def _round(self, media, ids, works, seconds):
-        """Run the named providers at once: {name: ProviderResult}. A provider
-        that outlives the time is reported as a timeout and left behind; its
-        thread ends by itself at its next request or read."""
-        stop = threading.Event()
-        deadline = time.monotonic() + seconds
-        pool = ThreadPoolExecutor(max_workers=max(1, len(works)))
-        futures = {pool.submit(self._run, name, media, ids, work, Budget(seconds, cancelled=stop)):
-                   name for name, work in works.items()}
-        pending, results = set(futures), {}
-        try:
-            while pending and time.monotonic() < deadline and not self.cancelled():
-                done, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
-                results.update((futures[f], f.result()) for f in done)
-        finally:
-            stop.set()
-            pool.shutdown(wait=False)
-        status = CANCELLED if self.cancelled() else TIMEOUT
-        results.update((futures[f], ProviderResult(futures[f], status)) for f in pending)
-        return results
-
-    def _run(self, name, media, ids, work, budget):
-        """One provider's search on its worker thread; never raises."""
-        start = time.monotonic()
-        try:
-            result = self._search_provider(name, media, ids, work, budget)
-        except ProviderError as e:
-            result = ProviderResult(name, e.status, e.reason)
-            if e.status == RATE_LIMITED:
-                self.cache.set_cooldown(name, e.retry_after or DEFAULT_COOLDOWN)
-        except Exception as e:  # a changed page must not take the other providers down
-            self.log(f"{name}: {type(e).__name__}: {e}")
-            result = ProviderResult(name, PARSE_ERROR, type(e).__name__)
-        result.elapsed = round(time.monotonic() - start, 2)
-        self.log(f"{name}: {result.status}, {len(result.subtitles)} subtitles, "
-                 f"{len(result.choices)} choices, {result.elapsed}s")
-        return result
-
-    def _search_provider(self, name, media, ids, work, budget):
-        provider = self._provider(name, budget)
-        caps = provider.capabilities
-        used = {(i.namespace, i.value) for i in ids if i.namespace in caps.id_namespaces}
-
-        def key():
-            # by what was asked, not by what this search has learnt since
-            return search_key(self._asked, name, {**self._settings(name),
-                                                  "ids": [] if caps.works else sorted(used),
-                                                  "work": work.provider_work_id if work else ""})
-
-        cached = self.cache.get_search(key()) if work or not caps.works else None
-        if cached:
-            return ProviderResult(name, work=work, subtitles=cached, used_ids=used)
-        self._check_cooldown(name)
-        if caps.works and not work:
-            work, choices = self._find_work(provider, media, ids)
-            if not work:
-                return ProviderResult(name, NO_RESULTS, choices=choices, used_ids=used)
-        subtitles = provider.search_subtitles(media, work, ids)
-        if not work:
-            subtitles = [s for s in subtitles if matching.belongs(media, s)]
-        elif work.season is not None:
-            for sub in subtitles:  # the page is the season's; the name may not say so
-                if sub.season is None and not coverage(sub.title).seasons:
-                    sub.season = work.season
-        if subtitles:
-            self.cache.put_search(key(), name, subtitles)
-        return ProviderResult(name, OK if subtitles else NO_RESULTS, work=work,
-                              subtitles=subtitles, used_ids=used)
-
-    @staticmethod
-    def _find_work(provider, media, ids):
-        """(work or None, choices). A listing may leave out year, type and
-        ids, so no work is taken before its own page has been read; a few
-        more pages are read when it is not clear which one it is."""
-        works = provider.discover_works(media, ids)
-        pages, failed = {}, set()   # by work id
-        while True:
-            work, choices = matching.judge_works(
-                media, [pages.get(w.provider_work_id, w) for w in works])
-            if work:
-                unread = [work] if work.provider_work_id not in pages else []
-            else:
-                unread = [w for w in choices if w.provider_work_id not in failed | set(pages)]
-                unread = unread[:max(0, VERIFY_WORKS - len(pages) - len(failed))]
-            if not unread:
-                return work, choices
-            for candidate in unread:
-                try:
-                    pages[candidate.provider_work_id] = provider.verify_work(candidate)
-                except ProviderError as e:
-                    provider.http.budget.check()
-                    if work or e.status not in (NETWORK_ERROR, PARSE_ERROR, TIMEOUT):
-                        raise
-                    failed.add(candidate.provider_work_id)  # still a choice for the user
+    def recall(self, item_key, media):
+        """The playing media with the user's earlier correction. One that says
+        nothing new must not cost it the ids and names that Kodi knows."""
+        told = self.cache.get_correction(item_key)
+        if not told or (told["title"].casefold() in map(str.casefold, media.titles)
+                        and told["year"] in (None, media.year)
+                        and (told["media_type"], told["season"]) ==
+                        (media.media_type, media.season)):
+            return media
+        return replace(media, **told, original_title="", aliases=[], external_ids=[])
 
     # ---- download ----
 
     def download(self, name, ref, dest, backend=None):
         """Fetch and unpack one subtitle into dest: DownloadResult."""
-        budget = Budget(DOWNLOAD_TIME)
-        limit = f"{name}:download"  # apart from the search, which may still be allowed
-        try:
-            self._check_cooldown(limit)
-            downloaded = self._in_thread(lambda: self._provider(name, budget).download(ref),
-                                         budget)
-        except ProviderError as e:
-            if e.status == RATE_LIMITED:
-                self.cache.set_cooldown(limit, min(e.retry_after or DEFAULT_COOLDOWN,
-                                                   MAX_DOWNLOAD_COOLDOWN))
-            return DownloadResult(e.status, e.reason, page_url=e.page_url)
-        except Exception as e:
-            self.log(f"{name}: {type(e).__name__}: {e}")
-            return DownloadResult(PARSE_ERROR, type(e).__name__)
-        return archive.unpack(downloaded, dest, backend)
+        def fetch():
+            self.check_cooldown(name, DOWNLOAD)
+            return self.provider(name, budget).download(ref)
 
-    def _in_thread(self, call, budget):
-        """Run a blocking call so that cancelling takes effect at once."""
-        pool = ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(call)
-        try:
-            while not future.done():
-                if self.cancelled():
-                    raise ProviderError(CANCELLED)
-                budget.check()
-                wait([future], timeout=0.2)
-            return future.result()
-        finally:
-            budget.cancel()
-            pool.shutdown(wait=False)
+        with self.runner() as runner:
+            budget = runner.budget(DOWNLOAD_TIME)
+            runner.start(name, budget, fetch)
+            (_, outcome), = runner.finished()
+        if not isinstance(outcome, ProviderError):
+            return archive.unpack(outcome, dest, backend)
+        if outcome.status == RATE_LIMITED:
+            self.cache.set_cooldown(name, DOWNLOAD, min(outcome.retry_after or DEFAULT_COOLDOWN,
+                                                        MAX_DOWNLOAD_COOLDOWN))
+        return DownloadResult(outcome.status, outcome.reason, page_url=outcome.page_url)
 
     # ---- health ----
 
     def health(self, names):
         """{name: [HealthStep]} of the named providers, checked at once."""
-        def check(name):
-            if name not in self.config.enabled:
-                return [HealthStep("config", DISABLED)]
-            if not PROVIDERS[name].is_configured(self._settings(name)):
-                return [HealthStep("config", NOT_CONFIGURED)]
-            try:
-                return self._provider(name, Budget(HEALTH_TIME, cancelled=stop)).health_check()
-            except Exception as e:
-                return [HealthStep("search", PARSE_ERROR, reason=type(e).__name__)]
+        steps = dict.fromkeys(names)    # in the order asked for
+        with self.runner() as runner:
+            for name in names:
+                if name not in self.config.enabled:
+                    steps[name] = [HealthStep("config", DISABLED)]
+                elif not self.configured(name):
+                    steps[name] = [HealthStep("config", NOT_CONFIGURED)]
+                else:
+                    budget = runner.budget(HEALTH_TIME)
+                    runner.start(name, budget, self.provider(name, budget).health_check)
+            for name, outcome in runner.finished():
+                steps[name] = [HealthStep("search", outcome.status, reason=outcome.reason)] \
+                    if isinstance(outcome, ProviderError) else outcome
+        return steps
 
-        stop = threading.Event()
-        pool = ThreadPoolExecutor(max_workers=max(1, len(names)))
-        futures = {name: pool.submit(check, name) for name in names}
-        deadline = time.monotonic() + HEALTH_TIME + 2
-        while not self.cancelled() and time.monotonic() < deadline \
-                and not all(f.done() for f in futures.values()):
-            time.sleep(0.1)
-        stop.set()
-        pool.shutdown(wait=False)
-        return {name: f.result() if f.done() else [HealthStep("search", TIMEOUT)]
-                for name, f in futures.items()}
+
+class _Search:
+    """One search. A provider is either at work, on one task, or at rest with
+    its latest ProviderResult in `results`."""
+
+    def __init__(self, service, runner, media, item_key):
+        self.service, self.runner, self.item_key = service, runner, item_key
+        self.config, self.cache, self.log = service.config, service.cache, service.log
+        self.asked = self.media = media     # as it came in; with all that was learnt since
+        self.ids = []           # of the media, those that other sites can be asked with
+        self.providers = {}     # name -> Provider, one instance for the whole search
+        self.results = {}
+        self.repeated = {}      # name -> result of its first search, once it searches again
+        self.answer = None      # the work the user chose, now or in an earlier search
+        self.end = time.monotonic() + self.config.search_time + LIST_TIME
+
+    def run(self, choose):
+        stored = self._stored_works()
+        self.answer = next((work for work, chosen in stored.values() if chosen), None)
+        self._learn([work for work, _ in stored.values()])
+        for name in self.config.enabled:
+            if self.service.configured(name):
+                budget = self.runner.budget(self.config.search_time)
+                self.providers[name] = self.service.provider(name, budget)
+                self._start(name, stored[name][0] if name in stored else None)
+            else:
+                self.results[name] = ProviderResult(name, NOT_CONFIGURED)
+        self._work_off()
+        if self._ask(choose):
+            self._work_off()
+        self._remember_silence()
+        results = [self.results[name] for name in self.config.enabled]
+        subtitles = matching.rank_subtitles(self.media, [s for r in results for s in r.subtitles],
+                                            self.config.prefs, self.config.enabled, self.log)
+        return SearchReport(subtitles, results)
+
+    def _stored_works(self):
+        """{name: (work, whether the user chose it)} of earlier searches."""
+        stored = {name: self.cache.get_work(self.item_key, name) for name in self.config.enabled}
+        # Another film can share the key. The work's title may have been learnt
+        # from another site, so it does not count against it.
+        return {name: hit for name, hit in stored.items() if hit and matching.score_work(
+            replace(self.media, aliases=[*self.media.aliases, hit[0].title]), hit[0])}
+
+    # ---- the loop ----
+
+    def _start(self, name, work=None):
+        """Put a provider to work: on the list of its work, else on a search."""
+        provider = self.providers[name]
+        budget = provider.http.budget
+        if self.results.pop(name, None):    # not its first step
+            budget.extend(min(time.monotonic() + LIST_TIME, self.end))
+        call = self._find if provider.capabilities.works and not work else self._list
+        self.runner.start(name, budget, call, provider, self.media, self.ids, work)
+
+    def _work_off(self):
+        """Take in results and start what they make possible, until all rest."""
+        for name, outcome in self.runner.finished():
+            self._take(name, outcome)
+            self._go_on()
+
+    def _take(self, name, outcome):
+        result = outcome
+        if isinstance(outcome, ProviderError):
+            result = ProviderResult(name, outcome.status, outcome.reason)
+            if outcome.status == RATE_LIMITED:
+                self.cache.set_cooldown(name, SEARCH, outcome.retry_after or DEFAULT_COOLDOWN)
+        self.log(f"{name}: {result.status}, {len(result.subtitles)} subtitles, "
+                 f"{len(result.choices)} choices")
+        first = self.repeated.get(name)
+        if first:       # it is only replaced by something better
+            self.repeated[name] = None
+            if (first.subtitles or first.choices) and not (result.work or result.subtitles):
+                result = first
+        self.results[name] = result
+        self._learn([result.work] if result.work else [], result.subtitles)
+        if result.work and result.status == OK:
+            self.cache.put_work(self.item_key, name, result.work, False)
+
+    def _go_on(self):
+        """Start the next step of every provider at rest that has one."""
+        for name, result in list(self.results.items()):
+            if result.status == UNDECIDED:
+                work = result.work or self._settle(result)
+                if work:
+                    self._start(name, work)
+                    continue
+            if name not in self.repeated and self._repeat_helps(result):
+                self.log(f"{name}: searching again with what others found")
+                self.repeated[name] = result
+                self._start(name)
+
+    def _settle(self, result):
+        """The work of an undecided provider by what is known now, or None."""
+        work, result.choices = matching.judge_works(self.media, result.choices)
+        if not work and self.answer:
+            work = next((w for w in result.choices if matching.same_work(w, self.answer)), None)
+            if work:
+                self.cache.put_work(self.item_key, result.provider, work, True)
+        return work
+
+    def _repeat_helps(self, result):
+        """A second search pays off when the first came to nothing, or went
+        by text only, and another source has an id it can look up; or when a
+        text search found nothing and a Latin title is known by now."""
+        caps = PROVIDERS[result.provider].capabilities
+        nothing = result.status in (NO_RESULTS, UNDECIDED) and not result.work
+        by_text = result.status == OK and not caps.works and not result.used_ids
+        fresh = any(i.namespace in caps.id_namespaces and i.source != result.provider
+                    and (i.namespace, i.value) not in result.used_ids for i in self.ids)
+        named = self.media.original_title != self.asked.original_title
+        return (fresh and (by_text or nothing)) or (named and nothing and not caps.works)
+
+    def _ask(self, choose):
+        """Let the user settle what is still open; whether that was done. An
+        earlier answer that did not fit a site means it lacks that work."""
+        rows = []
+        for name in self.config.enabled:
+            result = self.results[name]
+            for work in result.choices if result.status == UNDECIDED else ():
+                if not any(work.provider != row.provider and matching.same_work(work, row)
+                           for row in rows):
+                    rows.append(work)
+        if not rows or self.answer or not choose or self.service.cancelled():
+            return False
+        rows.sort(key=lambda w: -w.confidence)
+        index = choose(rows)
+        if index is None or not 0 <= index < len(rows):
+            return False
+        self.answer = answer = rows[index]
+        self.end = time.monotonic() + LIST_TIME
+        # at once: its list may fail, the answer stays right
+        self.cache.put_work(self.item_key, answer.provider, answer, True)
+        self._learn([answer])
+        self._start(answer.provider, answer)
+        self._go_on()
+        return True
+
+    def _learn(self, works, subtitles=()):
+        """Add the ids and titles of works taken to be the media, and the ids
+        of text hits. A hit proves nothing by its text alone, but one known id
+        vouches for its others."""
+        media = self.media
+        vouched = [s for s in subtitles if any(identity.relation(a, b) == "same" for a in
+                                               media.external_ids for b in s.external_ids)]
+        ids = [i for found in (*works, *vouched) for i in found.external_ids]
+        titles = [t for w in works for t in (w.title, *w.aliases)]
+        original = media.original_title
+        if not any(map(is_latin, media.titles)):  # learn the name that release names use
+            original = next((form for t in titles for form in sorted(matching.title_forms(t))
+                             if is_latin(form)), original)
+        aliases = filter(None, (*media.aliases, media.original_title, *titles))
+        self.media = replace(media, original_title=original, aliases=list(dict.fromkeys(aliases)),
+                             external_ids=list(dict.fromkeys((*media.external_ids, *ids))))
+        self.ids = identity.shareable(self.media.external_ids, self.media)
+
+    def _remember_silence(self):
+        """Spare the next searches the wait for a site that is down. When
+        nobody answered, the fault is more likely in our own network."""
+        if any(p.http.answered for p in self.providers.values()):
+            for name, provider in self.providers.items():
+                # None: it was not asked, so there is nothing new to remember
+                if self.results[name].status == TIMEOUT and provider.http.answered is False:
+                    self.cache.set_cooldown(name, SILENCE, SILENCE_COOLDOWN)
+
+    # ---- one provider's steps, on its thread ----
+
+    def _check_cooldowns(self, name):
+        self.service.check_cooldown(name, SEARCH)
+        if self.cache.cooldown(name, SILENCE) > 0:
+            raise ProviderError(TIMEOUT, "it did not answer a few minutes ago")
+
+    @staticmethod
+    def _usable(provider, ids):
+        """What the provider can look up: {(namespace, value)}."""
+        return {(i.namespace, i.value) for i in ids
+                if i.namespace in provider.capabilities.id_namespaces}
+
+    def _find(self, provider, media, ids, _):
+        """UNDECIDED with the work, whose list is still to come, or with the
+        choices; NO_RESULTS without either."""
+        self._check_cooldowns(provider.name)
+        work, choices = find_work(provider, media, ids)
+        return ProviderResult(provider.name, UNDECIDED if choices else NO_RESULTS, work=work,
+                              choices=choices, used_ids=self._usable(provider, ids))
+
+    def _list(self, provider, media, ids, work):
+        """The subtitles of the work, or those found by ids and text."""
+        name, settings = provider.name, self.service.settings(provider.name)
+        used = self._usable(provider, ids)
+        if work:
+            key = search_key(name, settings, work.provider_work_id,
+                             None if provider.capabilities.whole_work else self.asked)
+        else:   # by what was asked: the next search starts without what this one has learnt
+            key = search_key(name, settings, sorted(used), self.asked)
+        subtitles = self.cache.get_search(key)
+        if not subtitles:
+            self._check_cooldowns(name)
+            subtitles = provider.search_subtitles(media, work, ids)
+            if not work:
+                subtitles = [s for s in subtitles if matching.belongs(media, s)]
+            elif work.season is not None:
+                for sub in subtitles:  # the page is the season's; the name may not say so
+                    if sub.season is None and not coverage(sub.title).seasons:
+                        sub.season = work.season
+            if subtitles:
+                self.cache.put_search(key, subtitles)
+        return ProviderResult(name, OK if subtitles else NO_RESULTS, work=work,
+                              subtitles=subtitles, used_ids=used)
+
+
+def find_work(provider, media, ids):
+    """(work or None, plausible works). A provider may give its works at once
+    or one list per query; the next query is only made while no work is
+    likely. A listing may leave out year, type and ids, so no work is taken
+    before its own page has been read; a few more pages are read when it is
+    not clear which one it is."""
+    found = provider.discover_works(media, ids)
+    work, choices = None, []
+    listed = {}                 # by work id, as its own page has it once that is read
+    read, failed = set(), set()     # work ids
+    for works in [found] if isinstance(found, list) else found:
+        for listing in works:
+            listed.setdefault(listing.provider_work_id, listing)
+        while True:
+            work, choices = matching.judge_works(media, list(listed.values()))
+            if work:
+                unread = [work] if work.provider_work_id not in read else []
+            else:
+                unread = [w for w in choices if w.provider_work_id not in read | failed]
+                unread = unread[:max(0, VERIFY_WORKS - len(read | failed))]
+            if not unread:
+                break
+            for candidate in unread:
+                try:
+                    listed[candidate.provider_work_id] = provider.verify_work(candidate)
+                    read.add(candidate.provider_work_id)
+                except ProviderError as e:
+                    provider.http.budget.check()
+                    if work or e.status not in (NETWORK_ERROR, PARSE_ERROR, TIMEOUT):
+                        raise
+                    failed.add(candidate.provider_work_id)  # still a choice for the user
+        if any(w.confidence >= matching.ACCEPT for w in choices):
+            break
+    return work, choices

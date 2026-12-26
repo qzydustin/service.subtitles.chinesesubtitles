@@ -12,6 +12,7 @@ class Capabilities:
     """What a provider can do; the search is planned by it."""
     works: bool = False              # discover_works: the site lists works, not only subtitles
     id_namespaces: tuple = ()        # external ids it can look a work or subtitles up by
+    whole_work: bool = False         # a work's list is the same whatever episode plays
     file_hash: bool = False          # uses MediaContext.movie_hash
     required_settings: tuple = ()    # settings without which it cannot run
 

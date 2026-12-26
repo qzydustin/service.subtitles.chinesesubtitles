@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The Kodi layer: metadata, settings, listing, saving packs (needs Kodistubs)."""
+import dataclasses
 import io
 import json
 import os
@@ -14,9 +15,11 @@ import xbmc
 import xbmcvfs
 
 from core import archive
+from core.cache import Cache
 from core.http import NO_PROXY
 from core.models import (CHALLENGE_REQUIRED, INVALID_FILE, MOVIE, OK, TV, DownloadedFile,
-                         DownloadResult, MediaContext, ProviderResult, SubtitleCandidate)
+                         DownloadResult, MediaContext, ProviderResult, SubtitleCandidate,
+                         WorkCandidate)
 from core.service import SearchReport
 from kodi import actions, common, config, media, plugin
 
@@ -249,6 +252,7 @@ def test_every_string_exists():
     from core import models
     statuses = {v for k, v in vars(models).items() if k.isupper() and isinstance(v, str)
                 and not k.startswith("SCOPE_")} - {MOVIE, TV}
+    statuses.remove(models.UNDECIDED)       # the question, not a note, tells the user
     assert statuses == set(common.STATUS_STRINGS)
     assert set(actions.STAGES) >= {"search", "detail", "auth", "download"}
 
@@ -281,8 +285,83 @@ def test_failed_providers_are_mentioned_and_missing_keys_are_not(monkeypatch):
     d = Dialogs(monkeypatch)
     plugin.report_failures(SearchReport([], [
         ProviderResult("zimuku", "timeout"), ProviderResult("assrt", "not_configured"),
-        ProviderResult("subhd", "ok"), ProviderResult("opensubtitles", "no_results")]))
+        ProviderResult("subhd", "undecided"), ProviderResult("opensubtitles", "no_results")]))
     assert d.notes == ["Zimuku: timeout|"]
+
+
+# ---- search ----
+
+@pytest.fixture
+def searches(monkeypatch, play, settings, tmp_path):
+    """Searches by a Service with a real cache, whose reports are scripted:
+    a list of statuses, "ok" with one subtitle. Records what was searched."""
+    asked = []
+
+    def start(*reports):
+        waiting = list(reports)
+
+        def search(self, wanted, item, choose):
+            asked.append((wanted, item))
+            statuses = waiting.pop(0)
+            return SearchReport([SubtitleCandidate("subhd", "1", "x")] * ("ok" in statuses),
+                                [ProviderResult("subhd", s) for s in statuses])
+
+        monkeypatch.setattr(plugin.Service, "search", search)
+        monkeypatch.setattr(config, "cache", lambda: Cache(str(tmp_path / "cache.db")))
+        monkeypatch.setattr(xbmc.Monitor, "abortRequested", lambda self: False)
+        monkeypatch.setattr(xbmc, "getCondVisibility", lambda condition: False)
+        monkeypatch.setattr(media, "with_hash", lambda m: dataclasses.replace(m, movie_hash="h"))
+        return asked
+    return start
+
+
+def test_a_typed_title_is_remembered_for_the_playing_item(monkeypatch, searches, play):
+    Dialogs(monkeypatch)
+    asked = searches(["ok"], ["ok"])
+    play("/tv/a.mkv", Tag("x", "Wrong", 1, 1))
+    assert len(plugin.search("Breaking Bad S04E01")) == 1
+    play("/tv/b.mkv", Tag("x", "Wrong", 1, 2))
+    plugin.search()
+    assert [(m.title, m.season, m.episode, m.movie_hash) for m, _ in asked] == [
+        ("Breaking Bad", 4, 1, "h"), ("Breaking Bad", 4, 2, "h")]
+    assert len({item for _, item in asked}) == 1 and "wrong" in asked[0][1]
+
+
+def test_a_correction_in_the_dialog_is_searched_and_remembered(monkeypatch, searches, play):
+    Dialogs(monkeypatch, yes=True)
+    asked = searches(["no_results", "timeout"], ["ok"], ["ok"])
+    play("/m/x.mkv", Tag("Wrong"))
+    monkeypatch.setattr(media, "correct", lambda m: dataclasses.replace(m, title="Right"))
+    assert len(plugin.search()) == 1
+    plugin.search()
+    assert [m.title for m, _ in asked] == ["Wrong", "Right", "Right"]
+
+
+@pytest.mark.parametrize("statuses, asks", [
+    (["timeout", "network_error", "not_configured"], False), ([], False),
+    (["timeout", "no_results"], True), (["undecided"], True)])
+def test_the_title_is_only_doubted_when_a_site_answered(monkeypatch, searches, play, statuses,
+                                                        asks):
+    Dialogs(monkeypatch)
+    questions = []
+    monkeypatch.setattr(plugin.xbmcgui.Dialog, "yesno", lambda *a: questions.append(a))
+    searches(statuses)
+    play("/m/x.mkv", Tag("Film"))
+    assert plugin.search() == [] and bool(questions) == asks
+
+
+def test_a_file_without_a_title_is_asked_about_and_not_searched(monkeypatch, searches, play):
+    Dialogs(monkeypatch)
+    asked = searches()
+    monkeypatch.setattr(media, "current", lambda: MediaContext(video_filename="1.mkv"))
+    assert plugin.search() == [] and not asked
+
+
+def test_the_question_names_year_and_site(monkeypatch):
+    d = Dialogs(monkeypatch)
+    plugin.choose_work([WorkCandidate("zimuku", "1", "片 (2012)", year=2012),
+                        WorkCandidate("subhd", "2", "片", year=1998)])
+    assert d.lists == [["片 (2012)  [Zimuku]", "片 (1998)  [SubHD]"]]
 
 
 # ---- download ----
@@ -401,14 +480,13 @@ def test_a_closed_window_asks_nothing_more(monkeypatch, folder, play, settings, 
     monkeypatch.setattr(plugin.xbmcgui.Dialog, "yesno", lambda *a: asked.append(a))
     monkeypatch.setattr(plugin, "notify", asked.append)
 
-    class Service:
-        config = config.Config(enabled=[])
+    def search(self, *args):
+        window[0] = False
+        return SearchReport([], [ProviderResult("subhd", "timeout"),
+                                 ProviderResult("zimuku", "no_results")])
 
-        def search(self, *args, **kwargs):
-            window[0] = False
-            return SearchReport([], [ProviderResult("subhd", "timeout")])
-
-    monkeypatch.setattr(plugin, "make_service", lambda cancelled: Service())
+    monkeypatch.setattr(plugin.Service, "search", search)
+    monkeypatch.setattr(config, "cache", lambda: Cache(str(folder / "cache.db")))
     assert plugin.search() == []
 
     def closing(target):

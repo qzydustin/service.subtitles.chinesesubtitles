@@ -19,11 +19,12 @@ import xbmcvfs
 
 from core import archive
 from core.autosave import fanout_names, playback_candidates, rename_map, writable
+from core.cache import media_key
 from core.handoff import HandoffSession, lan_address
 from core.matcher import VIDEO_EXTS
 from core.models import (AUTH_FAILED, CANCELLED, CHALLENGE_REQUIRED, DISABLED,
                          DOWNLOAD_UNAVAILABLE, INVALID_FILE, LANGS, NETWORK_ERROR, NO_RESULTS,
-                         NOT_CONFIGURED, OK, RATE_LIMITED, build_label)
+                         NOT_CONFIGURED, OK, RATE_LIMITED, UNDECIDED, build_label)
 from core.providers.registry import PROVIDERS
 from core.service import Service
 
@@ -47,28 +48,36 @@ def canceller():
 # ---- search ----
 
 def search(text=None):
-    """Subtitles for the playing video, or for a title the user typed."""
+    """Subtitles for the playing video, or for a title the user typed. What the
+    user says is remembered for the playing item, whatever title it is about."""
     playing = media.current()
     wanted = media.from_text(text, playing) if text else playing
     if not wanted:
         return []
     cancelled = canceller()
     service = make_service(cancelled)
+    item = media_key(playing or wanted)
+    if text:
+        service.correct(item, wanted)
+    else:
+        wanted = service.recall(item, wanted)
     if any(PROVIDERS[name].capabilities.file_hash for name in service.config.enabled):
         wanted = media.with_hash(wanted)
     while True:
-        report = service.search(wanted, choose=choose_work) if wanted.title else None
-        if cancelled():
-            return []
-        if report:
+        if wanted.title:
+            report = service.search(wanted, item, choose_work)
+            if cancelled():
+                return []
             report_failures(report)
-            if report.subtitles:
+            # when no site answered, the title is not what is wrong
+            if report.subtitles or not report.answered:
                 return report.subtitles
         if not xbmcgui.Dialog().yesno(L(30720), L(30702)):
             return []
         wanted = media.correct(wanted)
         if not wanted:
             return []
+        service.correct(item, wanted)
 
 
 def choose_work(works):
@@ -80,7 +89,8 @@ def choose_work(works):
 def report_failures(report):
     """One passing note about providers that failed; the others' results stay."""
     failed = [f"{PROVIDERS[r.provider].label}: {status_text(r.status)}" for r in report.results
-              if r.status not in (OK, NO_RESULTS, DISABLED, NOT_CONFIGURED, CANCELLED)]
+              if r.status not in (OK, NO_RESULTS, UNDECIDED, DISABLED, NOT_CONFIGURED,
+                                  CANCELLED)]
     if failed:
         notify("  ".join(failed))
 
