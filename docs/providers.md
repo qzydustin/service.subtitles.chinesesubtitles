@@ -30,7 +30,7 @@
 | 详情页 | `/detail/{id}.html` | `li.dlsub a[href*="/dld/"]` |
 | 下载线路 | `/dld/…` | `a[rel~="nofollow"][href]`，有含 `/download/` 的地址时只用这些，最多试 6 条 |
 
-- 查询依次为「片名 原名 年份」「片名 原名」和各个片名，最多 4 个查询，每个最多 3 页，列出所需的季就停止。季不写进查询词。
+- 查询依次为「片名 原名 年份」「片名 原名」和各个片名，最多 4 个查询，有了很可能的作品就停止。每个查询最多 3 页，一次搜索最多 6 页；页面上有下一页的链接才翻页。季不写进查询词。
 - 语言图标的文字依次取 `data-original-title`、`alt`、`title`，都为空时看图标文件名。
 - 网站的防火墙可能返回 5 位数字的图片。`ZimukuSolver` 在本机用模板比对识别并应答，每个页面最多 3 次；读不出或仍被拒绝时是 `challenge_required`。
 - 下载线路返回网页、JSON 或空内容时换下一条，全部失败时，有网络错误、限流或超时就报告最后一个，否则是 `download_unavailable`；页面结构无法识别是 `parse_error`。
@@ -47,7 +47,7 @@
 | 下载 | `/sub/detail?id=…`，得到有时效的签名地址后立即下载，不保存地址 |
 | 健康检查 | `/user/quota` |
 
-- 文档写每分钟 20 次请求，2026-12-25 实测的 Token 是 5 次；由同一 Token 或同一 IP 共享，因此一次搜索最多 2 个查询，第一页满 15 条就不再放宽。
+- 文档写每分钟 20 次请求，2026-12-25 实测的 Token 是 5 次；由同一 Token 或同一 IP 共享，因此每一步最多 2 个查询，一次搜索最多 3 个，第一页满 15 条就不再放宽。再搜一次时只用新得知的片名。
 - 查询词去掉标点。剧集先搜 `片名 S04E13` 再搜 `片名 S04`。
 - 压缩包内的文件列表决定季、集和是否整季包。条目里只有一个字幕文件时先直接下载该文件（`/onthefly/`），网站拒绝时改下整个压缩包；其他条目下载整个压缩包。2026-12-25 实测 `/onthefly/` 返回 493，压缩包正常。
 - `page_url` 是用该字幕名搜索的网页：各字幕网页自己的地址规则没有文档，也未能确认。没有结果或下载地址时退回网站首页。
@@ -69,25 +69,21 @@
 
 | 步骤 | 页面或接口 | 选择器或内容 |
 | --- | --- | --- |
-| 搜索 | `/search/{关键词}`，最多 2 个片名；剧集的每个片名先带「第N季」再不带；每个查询最多 3 页 | `div.mb-4 a[href^="/d/"] img[alt]`；翻页 `ul.pagination a[href]` |
+| 搜索 | `/search/{关键词}`，最多 2 个片名；剧集的每个片名先带「第N季」再不带，有了很可能的作品就停止；每个查询最多 3 页，一次搜索最多 6 页 | `div.mb-4 a[href^="/d/"] img[alt]`；翻页 `ul.pagination a[href]` |
 | 作品页 | `/d/{豆瓣 ID}` | 标题 `h1`；类型 `h1 + div span`；外部 ID `h3 a[href]` |
 | 字幕表 | 同上 | 区块 `div.bg-white.shadow-sm.rounded-3.mb-5` 的直接子 `div`；带 `bg-light` 的是集数或「合集」标题；字幕链接 `a.link-dark[href^="/a/"]` |
-| 准备下载 | 打开 `/a/{sid}`，再 POST `/api/sub/prepare-download` | 返回一次性的 `/down/…` 页面 |
-| 下载 | 打开该页面，再 POST `/api/sub/down` | 返回文件地址 |
 
 - 作品 ID 就是豆瓣 ID，所以其他源找到的豆瓣 ID 可以直接打开作品页；页面不存在（404）时改用片名搜索。
-- `/down/…` 页面内的 `wechatConfig` 和 `turnstileConfig` 写明是否需要验证。任一项的 `required` 为真时，在最后的 POST 之前停止并报告 `challenge_required`。
-- 按页面脚本，中国时区的浏览器即使 `required` 为假也要微信验证。因此本机时区是 UTC+8 或 UTC+6 时同样报告 `challenge_required`；同时区的其他地区也会受影响。
-- 提示中含「频率、频繁、上限、次数」或 `dailyLimitReached` 时是 `rate_limited`，但同时含「验证」而没有 `dailyLimitReached` 时是 `challenge_required`；下载步骤的 403、404 是 `download_unavailable`，不当作验证码。
+- 不自动下载：网站在下载前要求微信公众号或 Turnstile 验证，插件不绕过它们，`download` 直接返回 `challenge_required` 和字幕页，由手机辅助下载完成。
 
 | 检查 | 结果 |
 | --- | --- |
 | Interstellar、Breaking Bad 第四季的搜索、作品页、字幕表 | 已验证 |
-| 下载 | 被要求微信公众号验证，没有取得文件；最后的 POST 和取文件只用模拟响应测试过 |
+| 下载 | 实测被要求微信公众号验证，所以改为手机辅助下载 |
 
 ## OpenSubtitles
 
-模块 `opensubtitles.py`，官方 REST API `https://api.opensubtitles.com/api/v1`（[文档](https://opensubtitles.stoplight.io/docs/opensubtitles-api/e3750fd63a100-getting-started)）。每次请求带 `Api-Key` 和 `User-Agent: ChineseSub v{版本}`；其中的 `VERSION` 必须与 `addon.xml` 的版本一致，有测试检查。
+模块 `opensubtitles.py`，官方 REST API `https://api.opensubtitles.com/api/v1`（[文档](https://opensubtitles.stoplight.io/docs/opensubtitles-api/e3750fd63a100-getting-started)）。每次请求带 `Api-Key` 和 `User-Agent: ChineseSub v{版本}`；版本由 `kodi/config.py` 从 `addon.xml` 传入。
 
 | 步骤 | 接口 |
 | --- | --- |
@@ -100,7 +96,7 @@
 - 能取得文件哈希时附上 `moviehash`。哈希只读文件首尾各 64 KiB，网络流不计算。
 - `ze` 是中文双语，但不说明是哪两种语言，所以只标双语，不标具体语言。
 - API Key 是 ChineseSub 自己的，写在 `API_KEY` 常量里：网站管理员要求每个应用内置自己的 Key，不要让用户自行创建（论坛答复 [2026-09-07](https://forum.opensubtitles.com/t/x/7998)、[2026-10-06](https://forum.opensubtitles.com/t/x/8038)）。Key 代表应用，不是秘密。不登录时每个 IP 每天 5 次下载。
-- 按 ID 搜不到时，再按片名搜一次；片名优先用拉丁字母的。
+- 按 ID 搜不到时，再按片名搜一次；片名优先用拉丁字母的。得知新的 ID 或片名后再搜时，只搜新的那部分。
 - 登录返回的 `base_url` 只在等于 `vip-api.opensubtitles.com` 时使用。
 
 | 响应 | 状态 |
@@ -164,14 +160,15 @@ class Example(Provider):
 要点：
 
 - `name` 用于设置、缓存和插件地址，发布后不要改。
-- 一个实例只服务一次任务，在一个线程上运行。不要访问 Kodi、缓存或其他源，也不要自己选择作品。
+- 一个实例服务一次下载、一次健康检查，或一次完整的搜索；搜索的各步先后执行，但可能在不同线程上。不要访问 Kodi、缓存或其他源，也不要自己选择作品。
 - 密钥经 `auth` 参数传递，不要写进网址、日志或 `ProviderError` 的原因。
 - `download_ref` 是稳定的 ID 或官方页面，不能是签名地址，因为它会被缓存。
-- 只填写网站明确给出的字段。季、集可以从 `title` 解析，由 `matching.py` 负责。
-- `langs` 和 `formats` 使用 `models.py` 中的代码，网站徽章文字可用 `languages_in` 转换。
+- 只填写网站明确给出的字段。季、集可以从 `title` 解析，由 `matching.py` 负责；没写季就留空，不要当作第一季。作品页的季只写在 `WorkCandidate.season` 上，由 `service.py` 补到字幕上。
+- 一次搜索中可能搜两次。第二次的 `media` 和 `ids` 只含第一次没有的片名和 ID，片名可能为空，这时只按 ID 搜。
+- `langs` 和 `formats` 使用 `models.py` 中的代码，网站徽章文字可用 `names.languages` 转换。
 - `health_steps` 的环节名只能是 `search`、`detail`、`auth`、`download`，且不能消耗下载额度。
 
-如果网站按作品组织字幕，设置 `works=True` 并实现 `discover_works`，并尽量实现 `verify_work`：每个将被选定的作品都会调用它来核对年份、类型和 ID，读到的页面应留给 `search_subtitles` 使用；这时 `search_subtitles` 会收到选定的 `work`。如果能用外部 ID 查找，在 `id_namespaces` 中声明 `imdb`、`tmdb` 或 `douban`，`ids` 参数里就是可以放心使用的 ID。作品页上的链接用 `identity.page_ids` 转成带作用域的 ID。
+如果网站按作品组织字幕，设置 `works=True` 并实现 `discover_works`，它用 `yield` 逐个给出每个查询的作品列表，最好的查询在前；作品页的列表与集数无关时再设置 `whole_work=True`，看下一集就不用重新请求。并尽量实现 `verify_work`：每个将被选定的作品都会调用它来核对年份、类型和 ID，读到的页面应留给 `search_subtitles` 使用；这时 `search_subtitles` 会收到选定的 `work`。如果能用外部 ID 查找，在 `id_namespaces` 中声明 `imdb`、`tmdb` 或 `douban`，`ids` 参数里就是可以放心使用的 ID。作品页上的链接用 `identity.page_ids` 转成带作用域的 ID。
 
 ### 2. 注册
 

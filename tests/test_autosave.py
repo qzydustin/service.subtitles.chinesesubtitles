@@ -2,29 +2,8 @@
 """Offline tests for mapping packs onto videos."""
 import pytest
 
-from core.autosave import (BILINGUAL_RE, fanout_names, lang_tag, playback_candidates,
-                           rename_map, writable)
-from core.matcher import episode_marker
-
-
-def test_episode_marker_variants():
-    assert episode_marker("Show.S02E05.720p") == (2, 5)
-    assert episode_marker("Show.S02.E05.720p") == (2, 5)  # dot-separated form
-    assert episode_marker("第12集") == (None, 12)
-    assert episode_marker("someone.EP3.x264") == (None, 3)
-    assert episode_marker("Show.S00E05.Special") == (0, 5)
-    assert episode_marker("某剧.第二季.第05集") == (2, 5)
-    assert episode_marker("Movie.2010.1080p") == (None, None)
-    assert episode_marker("[LoreLoli] Cat's Eye - 03 [BDRip 1440x1080 x264]") == (None, 3)
-    assert episode_marker("[sam] Chainsaw Man - 03v2 [BD 1080p FLAC] [0E05A166]") == (None, 3)
-    assert episode_marker("[sam] Chainsaw Man - 03V2 [BD]") == (None, 3)
-    assert episode_marker("show.s02e05") == episode_marker("Show.Ep05.S02E05") == (2, 5)
-    assert episode_marker("Show.S02EP05") == (2, 5)
-    assert episode_marker("Neon Genesis Evangelion - 01 - 1080p Hi10p [462728C9]") == (None, 1)
-    assert episode_marker("[Group] Title - 12.chs.ass") == (None, 12)
-    for name in ("Movie.2010.DTS-HD.MA.5.1-Group", "Movie (2010) - 1080p",
-                 "Movie (2010) DTS - 5.1", "Movie - 2019 [1080p]"):
-        assert episode_marker(name) == (None, None), name
+from core.autosave import (fanout_names, lang_tag, playback_candidates, rename_map, variant_rank,
+                           writable)
 
 
 def test_rename_map_fansub_pack_onto_dash_numbered_videos():
@@ -36,7 +15,8 @@ def test_rename_map_fansub_pack_onto_dash_numbered_videos():
     mapping = rename_map(subs, videos[2], videos)
     assert mapping == dict(zip(subs, videos[:3]))
     assert playback_candidates(mapping, videos[2]) == [subs[2]]
-    assert sorted(fanout_names(mapping, subs[2], video_stem=videos[2])) == subs[:2]
+    del mapping[subs[2]]
+    assert sorted(fanout_names(mapping, subs[2])) == subs[:2]
 
 
 def test_rename_map_single_subtitle():
@@ -137,39 +117,24 @@ def test_fanout_names_follows_picked_variant():
             "t.S01E03.chs.srt"]  # E03 lacks the bilingual twin
     siblings = ["Show.S01E01", "Show.S01E03"]
     mapping = rename_map(subs, "Show.S01E02", siblings)
-    picked = "t.S01E02.chs&eng.srt"
-    out = fanout_names(mapping, picked, video_stem="Show.S01E02")
+    others = {name: mapping[name] for name in subs if "E02" not in name}
+    out = fanout_names(others, "t.S01E02.chs&eng.srt")
     # one file per remaining episode: the picked variant, else the best one
     assert sorted(out) == ["t.S01E01.chs&eng.srt", "t.S01E03.chs.srt"]
-
-
-def test_fanout_names_movie_twins_stay_home():
-    subs = ["Movie.chs.srt", "Movie.chs&eng.srt"]
-    mapping = rename_map(subs, "Movie.2010", [])
-    # everything maps to the playing video: the player stores the pick,
-    # nothing is copied out
-    assert fanout_names(mapping, "Movie.chs&eng.srt", video_stem="Movie.2010") == []
-
-
-def test_fanout_names_without_pick():
-    subs = ["t.S01E01.srt", "t.S01E03.srt"]
-    mapping = rename_map(subs, "Show.S01E02", ["Show.S01E01", "Show.S01E03"])
-    # pack misses the playing episode: other episodes still fan out
-    assert sorted(fanout_names(mapping, "", video_stem="Show.S01E02")) == subs
 
 
 def test_bilingual_markers():
     for name in ("X.chs&eng.ass", "X.cht+eng.ass", "X.chs.eng.srt", "X.eng&chs.srt",
                  "X.简英.srt", "X.繁英.ass", "X.中英双语.srt", "X.简体&英文.srt",
                  "X.简体中文&英文.srt", "X.中文&英文.srt"):
-        assert BILINGUAL_RE.search(name), name
+        assert not variant_rank(name)[1], name
     for name in ("X.chs.ass", "X.eng.srt", "X.England.chs.srt", "X.简体.srt"):
-        assert not BILINGUAL_RE.search(name), name
+        assert variant_rank(name)[1], name
 
 
 def test_lang_tag_composites():
     assert lang_tag("X.chs&eng.ass") == "chs&eng"
-    assert lang_tag("X.cht+eng.ass") == "cht+eng"
+    assert lang_tag("X.cht+eng.ass") == "cht&eng"
     assert lang_tag("X.chs.ass") == "chs"
 
 
@@ -211,9 +176,38 @@ def test_season_comes_from_the_folder(one, two):
 def test_seasonless_pack_follows_the_playing_season():
     subs = ["E05.ass", "E06.ass"]
     videos = ["Show.S01E05", "Show.S01E06", "Show.S02E05", "Show.S02E06"]
-    assert rename_map(subs, "Show.S02E05", videos) == {
-        "E05.ass": "Show.S02E05", "E06.ass": "Show.S02E06"}
+    assert rename_map(subs, "Show.S01E05", videos) == {
+        "E05.ass": "Show.S01E05", "E06.ass": "Show.S01E06"}
+    # it may be season 1, or count through all seasons
+    assert rename_map(subs, "Show.S02E05", videos) == {}
+    assert rename_map(subs, "Show - 05", ["Show - 06"], season=2) == {}
     assert rename_map(subs, "Show.S00E05", videos) == {}
+
+
+def test_the_season_that_the_site_states_counts_for_a_pack_without_one():
+    subs = ["E05.ass", "E06.ass"]
+    videos = ["Show.S01E05", "Show.S01E06", "Show.S02E05", "Show.S02E06"]
+    assert rename_map(subs, "Show.S02E05", videos, filed=2) == {
+        "E05.ass": "Show.S02E05", "E06.ass": "Show.S02E06"}
+    assert rename_map(subs, "Show.S02E05", videos, filed=1) == {
+        "E05.ass": "Show.S01E05", "E06.ass": "Show.S01E06"}
+    assert set(rename_map(subs, "Show - 05", ["Show - 06"], filed=2)) == set(subs)
+    # what the files say comes first; specials are numbered differently everywhere
+    named = ["S01E05.ass", "S01E06.ass"]
+    assert set(rename_map(named, "Show.S02E05", videos, filed=2).values()) == set(videos[:2])
+    assert rename_map(subs, "Show.S00E05", videos, filed=0) == {}
+    assert rename_map(subs, "Show.S01E05", videos, filed=0) == {}
+
+
+def test_the_episode_that_kodi_knows_counts_for_a_name_without_one():
+    subs, videos = ["S04E02.ass", "S04E03.ass"], ["Box Cutter", "Face Off"]
+    assert rename_map(subs, "Face Off", videos, season=4, episode=3) == {subs[1]: "Face Off"}
+    assert rename_map(subs[:1], "Face Off", videos, season=4, episode=3) == {}
+    # the number in the name is the one that packs of such videos use
+    assert rename_map(["31.ass", "03.ass"], "Show - 31", [], season=1, episode=3) == {
+        "31.ass": "Show - 31"}
+    twins = ["简体.ass", "英文.ass"]
+    assert set(rename_map(twins, "Face Off", videos, season=4, episode=3)) == set(twins)
 
 
 def test_two_equal_videos_are_left_out():
@@ -282,13 +276,6 @@ def test_every_episode_form_tells_files_apart(name):
     assert rename_map([six + ".ass"], five, []) == {}
 
 
-def test_long_pack_without_seasons_is_not_the_playing_later_season():
-    subs = [f"[G] Show - {n:02}.ass" for n in range(1, 51)]
-    assert rename_map(subs, "Show.S02E05", ["Show.S02E06"]) == {}
-    assert rename_map(subs[:24], "Show.S02E05", []) == {subs[4]: "Show.S02E05"}
-    assert rename_map(subs, "Show.S01E05", []) == {subs[4]: "Show.S01E05"}
-
-
 def test_single_subtitle_of_another_episode():
     assert rename_map(["t.S01E05.ass"], "Show.S02E05", []) == {}
     assert rename_map(["t.E05.ass"], "Show.S01E06", []) == {}
@@ -298,9 +285,37 @@ def test_single_subtitle_of_another_episode():
 def test_language_folders():
     subs = ["简体/S01E01.ass", "繁体/S01E01.ass", "简体/S01E02.ass", "繁体/S01E02.ass"]
     mapping = rename_map(subs, "Show.S01E01", ["Show.S01E02"])
-    assert mapping[subs[1]] == "Show.S01E01.繁体"
+    assert mapping[subs[1]] == "Show.S01E01.cht"
     assert playback_candidates(mapping, "Show.S01E01", preferred=("cht",))[0] == subs[1]
-    assert fanout_names(mapping, subs[1], video_stem="Show.S01E01") == [subs[3]]
+    others = {name: mapping[name] for name in subs[2:]}
+    assert fanout_names(others, subs[1]) == [subs[3]]
+
+
+def test_the_playing_video_comes_before_another_copy():
+    files = ["S01E01.srt", "S01E02.srt"]
+    assert rename_map(files, "Show.S01E01.1080p", ["Show.S01E01.720p"]) == {
+        files[0]: "Show.S01E01.1080p"}
+
+
+def test_twins_of_a_film():
+    # an extra of the disc is not the film, and files that nothing tells apart are all kept
+    assert set(rename_map(["Film.srt", "Film.OVA.srt"], "Film", [])) == {"Film.srt"}
+    assert list(rename_map(["a.srt", "b.srt", "c.srt"], "Film", []).values()) == [
+        "Film", "Film.2", "Film.3"]
+
+
+def test_one_spelling_for_every_language_tag():
+    for name, tag in (("[G][Show][05][CHS].ass", "chs"), ("[G][Show][05][BIG5].ass", "cht"),
+                      ("X.简英.srt", "chs&eng"), ("X.中英.srt", "双语"), ("X.双语.srt", "双语"),
+                      ("X.[JPTC].ass", "cht&jpn"), ("X.srt", "")):
+        assert lang_tag(name) == tag, name
+
+
+def test_names_of_one_show_in_one_or_two_languages():
+    files = ["S01E05.srt", "S01E06.srt"]
+    for playing, other in (("老友记.Friends.S01E05", "Friends.S01E06"),
+                           ("The.Office.US.S01E05", "The.Office.S01E06")):
+        assert rename_map(files, playing, [other]) == dict(zip(files, (playing, other)))
 
 
 def test_writable_keeps_existing_files():

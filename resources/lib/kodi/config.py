@@ -4,12 +4,13 @@ import os
 
 from core.cache import Cache
 from core.http import NO_PROXY
-from core.models import FORMATS, SOURCES
+from core.models import FORMATS, ORIGINS
 from core.providers.registry import PROVIDERS
 from core.service import Config
 
 from .common import ADDON, PROFILE, log
 
+VERSION = ADDON.getAddonInfo("version")
 SETTINGS_VERSION = 2
 # Every setting v1 had. v2 uses other ids, so none of them is read any more;
 # Kodi keeps the stored values (a proxy password among them) until blanked.
@@ -64,13 +65,14 @@ def languages():
 def load():
     timeout = number("http_timeout", 10)
     secrets = {"assrt": {"token": text("assrt_token")},
-               "opensubtitles": {"username": text("opensubtitles_username"),
+               "opensubtitles": {"version": VERSION,
+                                 "username": text("opensubtitles_username"),
                                  "password": text("opensubtitles_password")}}
     return Config(
         enabled=[n for n in provider_order() if flag(f"{n}_enabled")],
         providers={n: {"timeout": timeout, **secrets.get(n, {})} for n in PROVIDERS},
         prefs={"langs": languages(), "bilingual_only": flag("bilingual_only"),
-               "origins": [x for x in SOURCES if flag(f"origin_{x}")],
+               "origins": [x for x in ORIGINS if flag(f"origin_{x}")],
                "formats": [x for x in FORMATS if flag(f"format_{x}")]},
         search_time=number("search_time", 25), proxy=proxy())
 

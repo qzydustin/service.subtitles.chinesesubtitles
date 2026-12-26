@@ -136,7 +136,7 @@ def test_redirect_to_another_host_drops_the_secrets(site):
 def test_a_body_is_repeated_on_the_same_host_only(site):
     site.pages[SITE + "/login"] = (307, {"Location": "/v2/login"}, b"")
     site.pages[SITE + "/v2/login"] = (308, {"Location": "http://other.example/login"}, b"")
-    e = failure(lambda: client(site).post(SITE + "/login", json={"password": "SECRET"}))
+    e = failure(lambda: client(site).request("POST", SITE + "/login", json={"password": "SECRET"}))
     assert e.status == NETWORK_ERROR
     assert [seen[1] for seen in site.seen] == [SITE + "/login", SITE + "/v2/login"]
     assert all(b"SECRET" in seen[3] for seen in site.seen)
@@ -144,7 +144,7 @@ def test_a_body_is_repeated_on_the_same_host_only(site):
 
 def test_a_redirected_post_becomes_a_get_without_the_body(site):
     site.pages[SITE + "/a"] = (302, {"Location": "/b"}, b"")
-    client(site).post(SITE + "/a", json={"x": 1})
+    client(site).request("POST", SITE + "/a", json={"x": 1})
     assert [(seen[0], seen[3]) for seen in site.seen][1] == ("GET", b"")
 
 
@@ -194,7 +194,7 @@ def test_a_body_that_breaks_off(site):
     assert failure(lambda: client(site).get(SITE + "/a")).status == NETWORK_ERROR
     assert len(site.seen) == 2
     # a download spends quota and a login counts, so a POST is never repeated
-    failure(lambda: client(site).post(SITE + "/a", json={}))
+    failure(lambda: client(site).request("POST", SITE + "/a", json={}))
     assert len(site.seen) == 3
 
 
@@ -262,13 +262,14 @@ def test_the_number_of_requests_is_limited(site):
 
 
 def test_a_cancelled_task_sends_and_waits_for_nothing(site):
-    c = client(site)
-    c.budget.cancel()
+    c, cancelled = client(site), threading.Event()
+    c.budget = Budget(20, cancelled=cancelled)
+    cancelled.set()
     assert failure(lambda: c.get(SITE)).status == CANCELLED and not site.seen
     assert failure(lambda: c.budget.sleep(5)).status == CANCELLED
 
 
-def test_a_deadline_is_only_ever_moved_back():
+def test_a_deadline_only_ever_gets_later():
     budget = Budget(0)
     assert failure(budget.check).status == TIMEOUT
     budget.extend(time.monotonic() + 5)

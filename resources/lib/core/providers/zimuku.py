@@ -10,14 +10,15 @@ from bs4 import BeautifulSoup
 
 from ..http import MAX_FILE_BYTES, filename_from_headers, ok
 from ..identity import page_ids
-from ..matcher import YEAR_RE, coverage, season_of
 from ..models import (CHALLENGE_REQUIRED, DOWNLOAD_UNAVAILABLE, FORMATS, PARSE_ERROR, TV,
-                      DownloadedFile, ProviderError, SubtitleCandidate, WorkCandidate, languages_in)
+                      DownloadedFile, ProviderError, SubtitleCandidate, WorkCandidate)
+from ..names import languages, one, parse
 from .base import Capabilities, Provider
 
 BASE_URL = "https://zimuku.org"
-MAX_PAGES = 3
+MAX_PAGES = 3        # of one query
 MAX_QUERIES = 4
+MAX_SEARCH_PAGES = 6     # of all queries of a search
 MAX_ANSWERS = 3      # to the digit image, per page
 MAX_LINES = 6        # download lines (mirrors) tried for one file; the backups come last
 # flag icon -> what its label would say
@@ -92,12 +93,6 @@ def _soup(resp):
     return BeautifulSoup(resp.text, "html.parser")
 
 
-def _meta(title):
-    """(season, year) of a work title; None for what it does not say."""
-    year = YEAR_RE.search(title)
-    return season_of(title), int(year.group(1)) if year else None
-
-
 def _flag(img):
     """What a language icon stands for. The live site leaves title empty
     (its tooltip script moves the text to data-original-title)."""
@@ -129,6 +124,7 @@ class Zimuku(Provider):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._pages = {}         # work id -> parsed page, read by two steps of one search
+        self._searches_left = MAX_SEARCH_PAGES
 
     def _get(self, path, page_url="", **kwargs):
         """GET through the site's Yunsuo firewall, which may ask for the
@@ -157,30 +153,26 @@ class Zimuku(Provider):
     # ---- search ----
 
     def discover_works(self, media, ids):
-        """Walk a query ladder until a rung lists the wanted season.
+        """One list per rung of a query ladder.
 
         Measured: the bilingual title leaves few junk rows ("Friends" alone:
         100 works; "老友记 Friends": 11) and a year pins remakes ("悲惨世界
         Les Misérables 2012": exactly the 2012 film). The season never enters
         the query ("老友记 第10季" once matched 第一季). The year is only a
-        hint: the site dates each season by its own air year, so a rung that
-        finds just other seasons is passed over.
+        hint: the site dates each season by its own air year, so that rung may
+        find just other seasons.
         """
         titles = media.titles
         both = " ".join(titles[:2])
         ladder = ([f"{both} {media.year}"] if media.year else []) + [both, *titles]
         for query in list(dict.fromkeys(filter(None, ladder)))[:MAX_QUERIES]:
-            works = self._search(query, media.media_type)
-            if any(not media.season or w.season in (None, media.season) for w in works):
-                return works
-        return []
+            yield self._search(query)
 
-    def _search(self, query, media_type=None):
-        """Works of the first result pages. Words are AND-matched. For a
-        series a row without a season marker is the first season, the site's
-        convention."""
+    def _search(self, query):
+        """Works of the first result pages. Words are AND-matched."""
         works = {}
-        for number in range(1, MAX_PAGES + 1):
+        for number in range(1, min(MAX_PAGES, self._searches_left) + 1):
+            self._searches_left -= 1
             params = {"q": query, "chost": "zimuku.org", **({"p": number} if number > 1 else {})}
             try:
                 soup = _soup(self._get("/search?" + urllib.parse.urlencode(params)))
@@ -194,17 +186,18 @@ class Zimuku(Provider):
                     if not works:
                         raise ProviderError(PARSE_ERROR, "unknown search page")
                 break
-            known = len(works)
             for link in soup.select("div.item div.title p.tt a[href]"):
                 m = re.search(r"/subs/(\d+)\.html", link["href"])
                 title = link.get_text(" ", strip=True)
                 if not m or not title:
                     continue
-                season, year = _meta(title)
+                stated = parse(title)
+                season = one(stated.seasons)
                 works.setdefault(m.group(1), WorkCandidate(
-                    self.name, m.group(1), title, year=year, media_type=TV if season else None,
-                    season=season or (1 if media_type == TV else None)))
-            if len(works) == known:      # the site repeats itself
+                    self.name, m.group(1), title, year=stated.year, season=season,
+                    media_type=None if season is None else TV))
+            pages = (urllib.parse.urlsplit(a["href"]).query for a in soup.select("a[href*='p=']"))
+            if not any(urllib.parse.parse_qs(q).get("p") == [str(number + 1)] for q in pages):
                 break
         return list(works.values())
 
@@ -223,7 +216,8 @@ class Zimuku(Provider):
     def _heading(soup):
         """(season, year) of the page's own title."""
         heading = soup.select_one("h1")
-        return _meta(heading.get_text(" ", strip=True)) if heading else (None, None)
+        stated = parse(heading.get_text(" ", strip=True) if heading else "")
+        return one(stated.seasons), stated.year
 
     def _ids(self, soup, media_type, season):
         return page_ids([a["href"] for a in soup.select("a[href]")], self.name, media_type, season)
@@ -233,8 +227,7 @@ class Zimuku(Provider):
         season, year = self._heading(soup)
         names = soup.find("h4", string=re.compile("^又名："))
         names = re.sub(r"\s*中文字幕下载\s*$", "", names.get_text()[3:]) if names else ""
-        media_type = TV if season else work.media_type
-        season = season or work.season
+        media_type = work.media_type if season is None else TV
         return replace(work, year=year or work.year, media_type=media_type, season=season,
                        aliases=[n.strip() for n in names.split(",") if n.strip()],
                        external_ids=self._ids(soup, media_type, season))
@@ -246,7 +239,6 @@ class Zimuku(Provider):
         return self._rows(soup)
 
     def _rows(self, soup):
-        page_season = self._heading(soup)[0]
         subs = []
         for row in soup.select("div.subs.box tbody tr"):
             link = row.select_one('a[href*="/detail/"]')
@@ -262,12 +254,10 @@ class Zimuku(Provider):
             count = stars.find_parent("td").find_next_sibling("td") if stars else None
             subs.append(SubtitleCandidate(
                 self.name, sid, title, download_ref=sid, page_url=f"{BASE_URL}/detail/{sid}.html",
-                langs=list(dict.fromkeys(c for flag in flags for c in languages_in(flag))),
+                langs=list(dict.fromkeys(c for flag in flags for c in languages(flag))),
                 bilingual=any("双语" in flag for flag in flags) if any(flags) else None,
                 formats=[f for f in formats if f in FORMATS],
                 group=group.get_text(strip=True) if group else "",
-                # a name that contradicts the page (a stray S03 file) keeps its say
-                season=None if coverage(title).seasons else page_season,
                 downloads=_count(count.get_text()) if count else None))
         return subs
 

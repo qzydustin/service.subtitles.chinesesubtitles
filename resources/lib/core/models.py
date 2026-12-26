@@ -6,6 +6,11 @@ empty), it is never guessed.
 """
 from dataclasses import dataclass, field
 
+
+def noop_log(message):
+    """Default logger; every core entry point accepts a `log` callable."""
+
+
 MOVIE, TV = "movie", "tv"
 
 # ---- external ids ----
@@ -49,7 +54,6 @@ class MediaContext:
     video_filename: str = ""
     movie_hash: str = ""        # OpenSubtitles hash, when it was cheap to compute
     external_ids: list = field(default_factory=list)
-    source: str = ""            # "kodi", "filename" or "user"
 
     @property
     def titles(self):
@@ -70,13 +74,12 @@ class WorkCandidate:
     media_type: str = None
     season: int = None
     external_ids: list = field(default_factory=list)
-    confidence: float = 0.0     # set by matching.score_work
 
 
-# Canonical vocabularies; SOURCES is ordered best-first.
+# Canonical vocabularies; ORIGINS is ordered best-first.
 LANGS = ("chs", "cht", "eng")
 FORMATS = ("ass", "srt", "ssa", "sub", "sup", "vtt")
-SOURCES = ("official", "reprint", "original", "ai", "machine")
+ORIGINS = ("official", "reprint", "original", "ai", "machine")
 
 
 @dataclass
@@ -85,16 +88,16 @@ class SubtitleCandidate:
     provider: str
     provider_subtitle_id: str
     title: str                                    # release or file name as listed
-    download_ref: str = ""                        # stable id or official page URL, never a signed link
+    download_ref: str = ""    # stable id or official page URL, never a signed link
     page_url: str = ""                            # official page a person can open, never signed
     work_title: str = ""                          # the work, when the site names it apart
     work_year: int = None
     langs: list = field(default_factory=list)     # codes of LANGS, or others such as "yue"
     bilingual: bool = None
     formats: list = field(default_factory=list)   # codes of FORMATS
-    origins: list = field(default_factory=list)   # codes of SOURCES
+    origins: list = field(default_factory=list)   # codes of ORIGINS
     group: str = ""                               # fansub or uploader
-    season: int = None                            # as the site states it; names are parsed by matching
+    season: int = None    # of the page or as stated; the service adds that of the name
     episode: int = None
     is_pack: bool = None
     downloads: int = None
@@ -141,11 +144,11 @@ class ProviderResult:
     """What one provider's search came to."""
     provider: str
     status: str = OK
-    reason: str = ""
     work: WorkCandidate = None                      # the work the subtitles belong to
     choices: list = field(default_factory=list)     # WorkCandidates, best first, when UNDECIDED
     subtitles: list = field(default_factory=list)
-    used_ids: set = field(default_factory=set)      # (namespace, value) the search relied on
+    used_ids: set = field(default_factory=set)      # (namespace, value) searched with
+    used_titles: list = field(default_factory=list)     # and the titles
 
 
 @dataclass
@@ -177,34 +180,34 @@ class HealthStep:
 
 # ---- back from the cache's JSON ----
 
+def _from_dict(cls, data):
+    return cls(**{**data, "external_ids": [ExternalId(**i) for i in data["external_ids"]]})
+
+
 def work_from_dict(data):
-    return WorkCandidate(**{**data, "external_ids": [ExternalId(**i) for i in data["external_ids"]]})
+    return _from_dict(WorkCandidate, data)
 
 
 def subtitle_from_dict(data):
-    return SubtitleCandidate(**{**data, "external_ids": [ExternalId(**i) for i in data["external_ids"]]})
+    return _from_dict(SubtitleCandidate, data)
 
 
-# ---- languages and labels ----
+# ---- labels ----
 
 LANG_MARKS = {"chs": "简", "cht": "繁", "yue": "粤", "eng": "英"}
-# what marks each language in a site badge or a filename ("简体中文", "chs&eng", "简英")
-LANG_WORDS = {"chs": ("chs", "简", "sc"), "cht": ("cht", "繁", "tc"), "yue": ("粤",),
-              "eng": ("eng", "英")}
-SOURCE_LABELS = {"official": "官方", "reprint": "精修", "original": "原创", "ai": "AI", "machine": "机翻"}
+ORIGIN_LABELS = {"official": "官方", "reprint": "精修", "original": "原创", "ai": "AI", "machine": "机翻"}
 
 
-def languages_in(text):
-    """Codes whose markers appear in a badge text or filename."""
-    low = text.lower()
-    return [code for code, words in LANG_WORDS.items() if any(w in low for w in words)]
+def hides_chinese(langs, bilingual):
+    """Whether a subtitle is bilingual without saying which Chinese it holds."""
+    return bool(bilingual) and not {"chs", "cht", "yue"} & set(langs)
 
 
 def build_label(sub):
     """Display label such as [简英][官方][ASS][合集][YYeTs] name.srt."""
     langs = "".join(mark for code, mark in LANG_MARKS.items() if code in sub.langs)
-    parts = (langs or ("双语" if sub.bilingual else ""),
-             next((text for key, text in SOURCE_LABELS.items() if key in sub.origins), ""),
+    parts = ("双语" if hides_chinese(sub.langs, sub.bilingual) else langs,
+             next((text for key, text in ORIGIN_LABELS.items() if key in sub.origins), ""),
              "/".join(f.upper() for f in sub.formats[:2]),
              "合集" if sub.is_pack else "",
              sub.group)

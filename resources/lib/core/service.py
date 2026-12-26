@@ -14,11 +14,11 @@ from dataclasses import dataclass, field, replace
 
 from . import archive, identity, matching
 from .cache import DOWNLOAD, SEARCH, SILENCE, search_key
-from .http import Budget, noop_log
-from .matcher import coverage, is_latin
+from .http import Budget
 from .models import (DISABLED, NETWORK_ERROR, NO_RESULTS, NOT_CONFIGURED, OK, PARSE_ERROR,
                      RATE_LIMITED, TIMEOUT, UNDECIDED, DownloadResult, HealthStep, ProviderError,
-                     ProviderResult)
+                     ProviderResult, noop_log)
+from .names import one, parse
 from .providers.registry import PROVIDERS
 
 VERIFY_WORKS = 3            # work pages one provider may open to tell candidates apart
@@ -29,7 +29,11 @@ POLL = 0.2                  # seconds between two looks at the user's cancelling
 DEFAULT_COOLDOWN = 60       # after a rate limit that states no waiting time
 SILENCE_COOLDOWN = 300      # a site that did not answer while others did
 MAX_DOWNLOAD_COOLDOWN = 900  # a daily quota may end sooner: the user can sign in
-CORRECTED = ("title", "media_type", "year", "season")   # what a correction is remembered by
+
+
+def _told(media):
+    """What a correction is remembered by; the episode is always Kodi's."""
+    return {name: getattr(media, name) for name in ("title", "media_type", "year", "season")}
 
 
 @dataclass
@@ -138,21 +142,16 @@ class Service:
             return _Search(self, runner, media, item_key).run(choose)
 
     def correct(self, item_key, media):
-        """Remember what the user says is playing. News makes the works be
-        chosen anew; saying the same again changes nothing."""
-        told = {name: getattr(media, name) for name in CORRECTED}
-        if told != self.cache.get_correction(item_key):
-            self.cache.forget_works(item_key)
-            self.cache.put_correction(item_key, told)
+        """Remember what the user says an item is, and let its works be chosen
+        anew: with the same details, the work is what was wrong."""
+        self.cache.forget_works(item_key)
+        self.cache.put_correction(item_key, _told(media))
 
     def recall(self, item_key, media):
         """The playing media with the user's earlier correction. One that says
         nothing new must not cost it the ids and names that Kodi knows."""
         told = self.cache.get_correction(item_key)
-        if not told or (told["title"].casefold() in map(str.casefold, media.titles)
-                        and told["year"] in (None, media.year)
-                        and (told["media_type"], told["season"]) ==
-                        (media.media_type, media.season)):
+        if told in (None, _told(media)):
             return media
         return replace(media, **told, original_title="", aliases=[], external_ids=[])
 
@@ -235,7 +234,7 @@ class _Search:
         stored = {name: self.cache.get_work(self.item_key, name) for name in self.config.enabled}
         # Another film can share the key. The work's title may have been learnt
         # from another site, so it does not count against it.
-        return {name: hit for name, hit in stored.items() if hit and matching.score_work(
+        return {name: hit for name, hit in stored.items() if hit and matching.verdict(
             replace(self.media, aliases=[*self.media.aliases, hit[0].title]), hit[0])}
 
     # ---- the loop ----
@@ -246,8 +245,15 @@ class _Search:
         budget = provider.http.budget
         if self.results.pop(name, None):    # not its first step
             budget.extend(min(time.monotonic() + LIST_TIME, self.end))
+        news, ids, first = self.media, self.ids, self.repeated.get(name)
+        if first:       # what it had the first time would find the same again
+            ids = [i for i in ids if (i.namespace, i.value) not in first.used_ids]
+            news = replace(news, title="", original_title=self._new_title(first), aliases=[])
+        result = ProviderResult(name, work=work, used_titles=self.media.titles, used_ids={
+            (i.namespace, i.value) for i in self.ids
+            if i.namespace in provider.capabilities.id_namespaces})
         call = self._find if provider.capabilities.works and not work else self._list
-        self.runner.start(name, budget, call, provider, self.media, self.ids, work)
+        self.runner.start(name, budget, call, provider, result, self.media, news, ids)
 
     def _work_off(self):
         """Take in results and start what they make possible, until all rest."""
@@ -258,11 +264,13 @@ class _Search:
     def _take(self, name, outcome):
         result = outcome
         if isinstance(outcome, ProviderError):
-            result = ProviderResult(name, outcome.status, outcome.reason)
+            self.log(f"{name}: {outcome}")
+            result = ProviderResult(name, outcome.status)
             if outcome.status == RATE_LIMITED:
                 self.cache.set_cooldown(name, SEARCH, outcome.retry_after or DEFAULT_COOLDOWN)
-        self.log(f"{name}: {result.status}, {len(result.subtitles)} subtitles, "
-                 f"{len(result.choices)} choices")
+        else:
+            self.log(f"{name}: {result.status}, {len(result.subtitles)} subtitles, "
+                     f"{len(result.choices)} choices")
         first = self.repeated.get(name)
         if first:       # it is only replaced by something better
             self.repeated[name] = None
@@ -288,12 +296,18 @@ class _Search:
 
     def _settle(self, result):
         """The work of an undecided provider by what is known now, or None."""
-        work, result.choices = matching.judge_works(self.media, result.choices)
-        if not work and self.answer:
-            work = next((w for w in result.choices if matching.same_work(w, self.answer)), None)
-            if work:
-                self.cache.put_work(self.item_key, result.provider, work, True)
+        if not self.answer:
+            work, result.choices = matching.judge_works(self.media, result.choices)
+            return work
+        work = matching.answer_among(self.media, self.answer, result.choices)
+        if work:
+            self.cache.put_work(self.item_key, result.provider, work, True)
         return work
+
+    def _new_title(self, result):
+        """The title for release names, "" when the result was found with it."""
+        title = self.media.original_title
+        return "" if title in result.used_titles else title
 
     def _repeat_helps(self, result):
         """A second search pays off when the first came to nothing, or went
@@ -304,22 +318,26 @@ class _Search:
         by_text = result.status == OK and not caps.works and not result.used_ids
         fresh = any(i.namespace in caps.id_namespaces and i.source != result.provider
                     and (i.namespace, i.value) not in result.used_ids for i in self.ids)
-        named = self.media.original_title != self.asked.original_title
-        return (fresh and (by_text or nothing)) or (named and nothing and not caps.works)
+        return (fresh and (by_text or nothing)) or (
+            nothing and not caps.works and bool(self._new_title(result)))
 
     def _ask(self, choose):
-        """Let the user settle what is still open; whether that was done. An
-        earlier answer that did not fit a site means it lacks that work."""
+        """Let the user settle what is still open; whether that was done. A site
+        lacks the work when an earlier answer did not fit it, or when another
+        site has decided and it only lists works with longer or shorter titles."""
+        decided = any(result.work for result in self.results.values())
+        least = matching.DOUBTED if decided else matching.POSSIBLE
         rows = []
         for name in self.config.enabled:
             result = self.results[name]
-            for work in result.choices if result.status == UNDECIDED else ():
-                if not any(work.provider != row.provider and matching.same_work(work, row)
-                           for row in rows):
-                    rows.append(work)
+            if result.status == UNDECIDED and any(
+                    matching.verdict(self.media, work) >= least for work in result.choices):
+                # what an answer above settles for this site needs no row of its own
+                settled = [matching.answer_among(self.media, row, result.choices) for row in rows]
+                rows += [work for work in result.choices if work not in settled]
         if not rows or self.answer or not choose or self.service.cancelled():
             return False
-        rows.sort(key=lambda w: -w.confidence)
+        _, rows = matching.judge_works(self.media, rows)
         index = choose(rows)
         if index is None or not 0 <= index < len(rows):
             return False
@@ -342,9 +360,9 @@ class _Search:
         ids = [i for found in (*works, *vouched) for i in found.external_ids]
         titles = [t for w in works for t in (w.title, *w.aliases)]
         original = media.original_title
-        if not any(map(is_latin, media.titles)):  # learn the name that release names use
-            original = next((form for t in titles for form in sorted(matching.title_forms(t))
-                             if is_latin(form)), original)
+        if not any(map(matching.is_latin, media.titles)):   # learn what release names use
+            original = next((name for title in titles for name in parse(title).titles
+                             if matching.is_latin(name)), original)
         aliases = filter(None, (*media.aliases, media.original_title, *titles))
         self.media = replace(media, original_title=original, aliases=list(dict.fromkeys(aliases)),
                              external_ids=list(dict.fromkeys((*media.external_ids, *ids))))
@@ -366,56 +384,61 @@ class _Search:
         if self.cache.cooldown(name, SILENCE) > 0:
             raise ProviderError(TIMEOUT, "it did not answer a few minutes ago")
 
-    @staticmethod
-    def _usable(provider, ids):
-        """What the provider can look up: {(namespace, value)}."""
-        return {(i.namespace, i.value) for i in ids
-                if i.namespace in provider.capabilities.id_namespaces}
+    # Each fills in the result. The site is asked with `news` and `ids`, and
+    # what it answers is judged by all that is known of the media.
 
-    def _find(self, provider, media, ids, _):
+    def _find(self, provider, result, media, news, ids):
         """UNDECIDED with the work, whose list is still to come, or with the
         choices; NO_RESULTS without either."""
         self._check_cooldowns(provider.name)
-        work, choices = find_work(provider, media, ids)
-        return ProviderResult(provider.name, UNDECIDED if choices else NO_RESULTS, work=work,
-                              choices=choices, used_ids=self._usable(provider, ids))
+        result.work, result.choices = find_work(provider, media,
+                                                provider.discover_works(news, ids))
+        result.status = UNDECIDED if result.choices else NO_RESULTS
+        return result
 
-    def _list(self, provider, media, ids, work):
+    def _list(self, provider, result, media, news, ids):
         """The subtitles of the work, or those found by ids and text."""
-        name, settings = provider.name, self.service.settings(provider.name)
-        used = self._usable(provider, ids)
+        name, settings, work = provider.name, self.service.settings(provider.name), result.work
         if work:
             key = search_key(name, settings, work.provider_work_id,
                              None if provider.capabilities.whole_work else self.asked)
         else:   # by what was asked: the next search starts without what this one has learnt
-            key = search_key(name, settings, sorted(used), self.asked)
+            key = search_key(name, settings, sorted(result.used_ids), self.asked)
         subtitles = self.cache.get_search(key)
         if not subtitles:
             self._check_cooldowns(name)
-            subtitles = provider.search_subtitles(media, work, ids)
+            subtitles = provider.search_subtitles(news, work, ids)
             if not work:
                 subtitles = [s for s in subtitles if matching.belongs(media, s)]
-            elif work.season is not None:
-                for sub in subtitles:  # the page is the season's; the name may not say so
-                    if sub.season is None and not coverage(sub.title).seasons:
-                        sub.season = work.season
+            for sub in subtitles:   # its name counts before the page that it stands on
+                if sub.season is None:
+                    named = parse(sub.title).seasons
+                    sub.season = one(named) if named or not work else work.season
             if subtitles:
                 self.cache.put_search(key, subtitles)
-        return ProviderResult(name, OK if subtitles else NO_RESULTS, work=work,
-                              subtitles=subtitles, used_ids=used)
+        result.status, result.subtitles = OK if subtitles else NO_RESULTS, subtitles
+        return result
 
 
-def find_work(provider, media, ids):
-    """(work or None, plausible works). A provider may give its works at once
-    or one list per query; the next query is only made while no work is
-    likely. A listing may leave out year, type and ids, so no work is taken
-    before its own page has been read; a few more pages are read when it is
-    not clear which one it is."""
-    found = provider.discover_works(media, ids)
+def find_work(provider, media, queries):
+    """(work or None, plausible works). `queries` gives one list of works per
+    query; the next one is only made while no work is likely. A listing may
+    leave out year, type and ids, so no work is taken before its own page has
+    been read; a few more pages are read when it is not clear which one it is."""
     work, choices = None, []
     listed = {}                 # by work id, as its own page has it once that is read
     read, failed = set(), set()     # work ids
-    for works in [found] if isinstance(found, list) else found:
+    queries = iter(queries)
+    while not choices or matching.verdict(media, choices[0]) < matching.LIKELY:
+        try:
+            works = next(queries)
+        except StopIteration:
+            break
+        except ProviderError as e:
+            if not choices:
+                raise
+            provider.log(f"a later query failed: {e}")  # what the earlier ones found is still good
+            break
         for listing in works:
             listed.setdefault(listing.provider_work_id, listing)
         while True:
@@ -436,6 +459,4 @@ def find_work(provider, media, ids):
                     if work or e.status not in (NETWORK_ERROR, PARSE_ERROR, TIMEOUT):
                         raise
                     failed.add(candidate.provider_work_id)  # still a choice for the user
-        if any(w.confidence >= matching.ACCEPT for w in choices):
-            break
     return work, choices

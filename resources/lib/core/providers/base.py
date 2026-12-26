@@ -3,8 +3,8 @@
 import time
 from dataclasses import dataclass
 
-from ..http import HttpClient, noop_log
-from ..models import OK, PARSE_ERROR, HealthStep, ProviderError
+from ..http import HttpClient
+from ..models import OK, PARSE_ERROR, HealthStep, ProviderError, noop_log
 
 
 @dataclass(frozen=True)
@@ -20,9 +20,10 @@ class Capabilities:
 class Provider:
     """One subtitle site.
 
-    An instance serves one task (a search, a download or a health check) on
-    one thread. It raises ProviderError for every known failure, never
-    touches the GUI, the cache or another provider, and never decides
+    An instance serves one download, one health check or one whole search,
+    whose steps run one after the other on changing threads. It raises
+    ProviderError for every known failure, states only what the site states,
+    never touches the GUI, the cache or another provider, and never decides
     between works: matching does that for all of them.
     """
     name = ""                        # stable key: settings, cache, plugin URLs
@@ -45,10 +46,13 @@ class Provider:
     # ---- search ----
 
     def discover_works(self, media, ids):
-        """WorkCandidates for the media, unscored and unfiltered, at most a
-        few pages of them. `ids` are the shareable ExternalIds; a provider
-        that can open a work by id returns just that one. Only called when
-        capabilities.works."""
+        """Yield one list of WorkCandidates per query, best query first. The
+        next is only asked for while no work is likely, so a provider need not
+        judge what it found. `ids` are the shareable ExternalIds; a work that
+        can be opened by one comes first. Only called when capabilities.works.
+
+        A site is searched twice when others found something new. The second
+        time media and ids hold only that, so there may be no title."""
         raise NotImplementedError
 
     def verify_work(self, work):
@@ -59,9 +63,11 @@ class Provider:
 
     def search_subtitles(self, media, work, ids):
         """SubtitleCandidates. `work` is the chosen WorkCandidate, or None
-        for providers without works, which search by ids or text. Rows that
-        clearly belong to other episodes may be left out; matching filters
-        again anyway. May extend work.external_ids from the page it reads."""
+        for providers without works, which search by ids or text; a second
+        search is as for discover_works. Rows that clearly belong to other
+        episodes may be left out; matching filters again anyway. The season
+        of the page is not repeated on its rows. May extend
+        work.external_ids from the page it reads."""
         raise NotImplementedError
 
     # ---- download ----

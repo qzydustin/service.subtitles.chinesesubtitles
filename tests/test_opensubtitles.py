@@ -78,7 +78,7 @@ def failure(call):
 
 
 def test_client_headers():
-    assert provider().http._session.headers["User-Agent"] == "ChineseSub v2.0.0"
+    assert provider(version="2.1.0").http._session.headers["User-Agent"] == "ChineseSub v2.1.0"
 
 
 def test_configured_by_the_shipped_key(monkeypatch):
@@ -102,7 +102,6 @@ def test_configured_by_the_shipped_key(monkeypatch):
      f"imdb_id=1683088&{LANGS}"),
     (MOVIE_MEDIA, [], f"{LANGS}&query=interstellar&type=movie&year=2014"),
     (EPISODE, [], f"episode_number=13&{LANGS}&query=breaking+bad&season_number=4&type=episode"),
-    (MediaContext(video_filename="Some.Film.mkv"), [], f"{LANGS}&query=some.film.mkv"),
     (MediaContext(title="鱿鱼游戏", original_title="오징어 게임", aliases=["Squid Game"]), [],
      f"{LANGS}&query=squid+game"),
     (MediaContext(title="鱿鱼游戏", original_title="오징어 게임"), [],
@@ -129,8 +128,9 @@ def test_text_search_when_the_id_finds_nothing():
     assert len(it.search_subtitles(MOVIE_MEDIA, None, [MOVIE_IMDB])) == 1
     assert [url.partition("?")[2] for _, url, _, _ in it.calls] == [
         f"imdb_id=816692&{LANGS}&type=movie", f"{LANGS}&query=interstellar&type=movie&year=2014"]
-    it = provider(EMPTY)        # a text search is not repeated
-    assert it.search_subtitles(MOVIE_MEDIA, None, []) == []
+    for media, ids in ((MOVIE_MEDIA, []), (MediaContext(MOVIE), [MOVIE_IMDB])):
+        it = provider(EMPTY)    # by the title alone, and by a new id alone
+        assert it.search_subtitles(media, None, ids) == []
 
 
 def test_a_failing_second_page_keeps_the_first():
@@ -223,6 +223,12 @@ def test_used_up_quota_tells_when_it_resets():
     e = failure(lambda: provider((406, {}, {"message": message, "reset_time_utc": reset}))
                 .download("123"))
     assert (e.status, e.reason) == (RATE_LIMITED, message) and 3590 <= e.retry_after <= 3600
+
+
+def test_a_reset_time_in_the_past_means_no_wait():
+    e = failure(lambda: provider((406, {}, {"message": "quota", "reset_time_utc":
+                                            "2022-04-08T13:03:15.000Z"})).download("123"))
+    assert (e.status, e.retry_after) == (RATE_LIMITED, 0)
 
 
 def test_an_incomplete_reset_time_is_still_a_quota():

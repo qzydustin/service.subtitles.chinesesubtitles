@@ -21,6 +21,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from datetime import date
 from functools import lru_cache
+from itertools import takewhile
 
 LONGEST = 300       # characters read of a name
 WIDEST = 200        # a range of more episodes is a misprint
@@ -50,13 +51,12 @@ class Name:
     year: int = None
     seasons: tuple = ()     # ranges are expanded
     episodes: tuple = ()
-    weak: frozenset = frozenset()   # "episodes", "year": likely, not certain
+    weak: bool = False      # the episodes are likely, not certain
     alt: tuple = ()         # other (season, episode) readings, None for unknown
     sequel: int = None      # number at the end of the first title
     special: bool = False   # is an OVA, SP, theatrical film of a series ...
     extras: bool = False    # adds such extras to regular episodes
     complete: bool = False
-    date: tuple = None      # (year, month, day) of a dated show
     langs: tuple = ()
     bilingual: bool = False
     release: Release = Release()
@@ -102,6 +102,11 @@ def number(raw):
             + (_CN_DIGIT.index(ones) + 1 if ones else 0))
 
 
+def one(numbers):
+    """The only one of the seasons or episodes that a name states, else None."""
+    return next(iter(numbers)) if len(numbers) == 1 else None
+
+
 # "01-S01E03", "02-1x03", "01v2-04": what repeats the season or is a version
 _REPEATED_RE = re.compile(r's\d+[\s._]*(?=e)|(?<=\W)\d+(?=x)|(?<=\d)v\d', re.I)
 _STEP_RE = re.compile(rf'(?:[^\d{_CN}]*?([-~–至到]|to))?[^\d{_CN}]*(\d+|[{_CN}]+)', re.I)
@@ -124,7 +129,7 @@ def _date(*parts):
     if month > 12:
         month, day = day, month
     try:
-        return date(year + 2000 if year < 100 else year, month, day).timetuple()[:3]
+        return date(year + 2000 if year < 100 else year, month, day)
     except ValueError:
         return None
 
@@ -140,6 +145,8 @@ _SEP = r'[\s._-]?'
 _CHANNELS = r'(?:[\s.]?[1-9][. ][0-2](?!\d))?(?:x\d)?'
 _CODE = (r'(?:chs|cht|chi|zho|zh[-_](?:cn|tw|hans|hant)|jpsc|jptc|big5|gb|sc|tc|eng?|jpn?|jap|kor?'
          r'|zh|cn)')
+_LANG_WORD = (r'(?:[简繁簡中英日国國粤粵][体體简繁簡中英日粤粵双雙]*|双|雙)'
+              r'(?:[语語]|[文体體]|双字|字幕|字(?!幕)|内[封嵌])(?:中字|中英|字幕)?')
 
 # (kind, value, pattern); of two rows that fit at one place the first counts.
 # A value of None is the matched text itself.
@@ -166,8 +173,7 @@ _TAGS = (
                   r'|(?<=[\[(])[0-9a-f]{8}(?=[\])])'),
     ("lang", None, rf'(?:chs|cht|jpsc|jptc|big5|zh[-_](?:cn|tw|hans|hant))(?:[&+._ ]{_CODE})*'
                    rf'|{_CODE}(?:[&+._ ]{_CODE})+'
-                   r'|(?:[简繁簡中英日国國粤粵][体體简繁簡中英日粤粵双雙]*|双|雙)'
-                   r'(?:[语語]|[文体體]|双字|字幕|字(?!幕)|内[封嵌])(?:中字|中英|字幕)?'
+                   rf'|{_LANG_WORD}(?:[&+]{_LANG_WORD})*'
                    r'|[简繁簡][体體]?[英日中]|中英|[内外][封挂嵌](?:字幕)?'),
     ("complete", None, rf'全\s*(?:\d+|[{_CN}]+)\s*[集话話回期季]|全[集剧]|合集|完结(?!篇)|完結(?!篇)'
                        r'|complete[. ](?:series|season|miniseries)'),
@@ -207,7 +213,7 @@ _LANGS = tuple((code, re.compile(pattern, re.I)) for code, pattern in (
     ("chs", rf'[简簡]|{_EDGE}(?:chs|sc|jpsc|gb|zh[-_](?:cn|hans)){_EDGE}'),
     ("cht", rf'繁|{_EDGE}(?:cht|tc|jptc|big5|zh[-_](?:tw|hant)){_EDGE}'),
     ("yue", r'[粤粵]'),
-    ("eng", rf'英|{_EDGE}eng?{_EDGE}'),
+    ("eng", rf'英|{_EDGE}(?:eng?|english){_EDGE}'),
     ("jpn", rf'日|{_EDGE}(?:jpn?|jap|jpsc|jptc){_EDGE}'),
     ("kor", rf'韩|韓|{_EDGE}kor?{_EDGE}'),
 ))
@@ -602,10 +608,6 @@ def _is_bilingual(tag):
 def _build(reading, titles):
     text, year, specials = reading.text, reading.year, reading.of("special")
     seasons, episodes, weak, alt = _numbering(reading)
-    # "Reply.1988.S01E20": the year may be the end of the title
-    doubted = year and re.match(r'[\s._-]', text[year.end:]) and any(
-        not text[year.end:m.start].strip(_FILL) and m.start > year.end
-        for m in reading.of("both", "episode", "season"))
     # "S03+OVA", "全集 含特典", "特典付" name additions
     added = [m for m in specials if _JOINED_RE.search(text[:m.start])
              or m.text[0] in "含附带" or text[m.end:m.end + 1] == "付"]
@@ -614,12 +616,10 @@ def _build(reading, titles):
     langs = [m.text for m in reading.of("lang")]
     return Name(
         titles=titles, year=year.value if year else None, seasons=seasons, episodes=episodes,
-        weak=frozenset(name for name, holds in (("episodes", weak), ("year", doubted)) if holds),
-        alt=alt, sequel=sequel if sequel > 1 else None,
+        weak=weak, alt=alt, sequel=sequel if sequel > 1 else None,
         special=len(specials) > len(added) or seasons == (0,)
         or reading.number is not None and reading.number.kind == "decimal",
         extras=bool(added), complete=bool(reading.of("complete")),
-        date=next((m.value for m in reading.of("date")), None),
         langs=languages(" ".join(langs)), bilingual=any(map(_is_bilingual, langs)),
         release=_release(reading))
 
@@ -645,29 +645,30 @@ GENERIC_FOLDERS = frozenset((
     "movie", "movies", "film", "films", "tv", "tvshows", "tv shows", "shows", "series", "anime",
     "video", "videos", "media", "download", "downloads", "电影", "电视剧", "动漫", "动画", "下载",
     "视频", "新建文件夹"))
-_WORD_RE = re.compile(rf'[^\W\d_]{{3}}|[{CJK}]')
+_WORD_RE = re.compile(rf'[^\W\d_]{{3}}|[{CJK}]|^(?:19|20)\d\d$')     # "1917" is a film
+_HASH_RE = re.compile(r'\b(?=[a-f]*\d)[\da-f]{8,}\b', re.I)
 
 
 def _states_title(name):
     """Whether a name has a title that is more than numbers or a hash."""
-    title = "".join(name.titles[:1])
+    title = _HASH_RE.sub("", "".join(name.titles[:1]))
     return bool(title) and (title.isalpha() or bool(_WORD_RE.search(title)))
 
 
 def parse_path(path):
     """R8: read a file with its folders: they supply the season and the title
     that its own name lacks, the nearest first, and a folder of specials
-    marks it."""
+    marks it. Nothing above a folder for all kinds of videos is a title."""
     *folders, own = [parse(part) for part in re.split(r'[\\/]', path) if part] or [Name()]
     folders.reverse()
     found = {}
     if not own.seasons:
         found["seasons"] = next((f.seasons for f in folders if len(f.seasons) == 1), ())
-    outer = next((f for f in folders if _states_title(f)
-                  and key(f.titles[0]) not in GENERIC_FOLDERS), None)
+    near = takewhile(lambda f: key("".join(f.titles[:1])) not in GENERIC_FOLDERS, folders)
+    outer = next(filter(_states_title, near), None)
     if outer and not _states_title(own):
         found.update(titles=outer.titles, sequel=outer.sequel, year=own.year or outer.year)
-    if any(f.special and not (f.seasons or f.episodes or f.extras) for f in folders) \
+    if any(f.special and not (f.episodes or f.extras) for f in folders) \
             and not (own.episodes and any(own.seasons)):
         found["special"] = True
     return replace(own, **found)
@@ -679,5 +680,7 @@ def key(title):
     text = unicodedata.normalize("NFKD", title).casefold().replace("&", " and ")
     text = "".join(c for c in text if not unicodedata.combining(c) and c not in "'’")
     text = " ".join(re.findall(r'[^\W_]+', unicodedata.normalize("NFC", text)))
-    text = re.sub(r'(?<=\s)(?:x|ix|iv|v?i{2,3}|vi?)$', lambda m: str(number(m.group())), text)
+    roman = r'(?:x|ix|iv|v?i{2,3}|vi?)'
+    text = re.sub(rf'(?<=\s){roman}$|(?<=[{CJK}]){roman}(?!\w)',
+                  lambda m: str(number(m.group())), text)
     return re.sub(rf'(?<=[{CJK}]) (?=\d)', "", text)

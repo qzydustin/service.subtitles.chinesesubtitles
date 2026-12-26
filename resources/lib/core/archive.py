@@ -3,14 +3,16 @@
 
 Everything a site or a phone sends is untrusted: content decides what a file
 is, sizes are measured while reading, and files are written under numbers in
-the caller's folder, so no packed name ever becomes a path.
+a new folder, so no packed name ever becomes a path.
 """
 import importlib
 import io
 import os
 import re
+import shutil
 import stat
 import tarfile
+import tempfile
 import zipfile
 
 from ._gbk_codec import fix_zip_filename
@@ -29,7 +31,6 @@ LATE_CUES = 60                          # seconds a cue may start after the end
 MIN_COVERED = 0.7                       # of the video, before the last cue
 
 HEAD_BYTES = 8192                       # enough to tell what a file is
-SUBTITLE_EXTS = (".srt", ".sub", ".smi", ".ssa", ".ass", ".sup", ".vtt")
 
 # ---- what a file is ----
 
@@ -41,6 +42,9 @@ _STREAMS = {"gzip": "gzip", "bzip2": "bz2", "xz": "lzma"}   # kind -> module wit
 # the extensions a kind may carry; the first one replaces a wrong one
 _EXTS = {"srt": (".srt",), "ass": (".ass", ".ssa"), "vtt": (".vtt",), "smi": (".smi",),
          "sup": (".sup",), "microdvd": (".sub",), "vobsub": (".sub",), "idx": (".idx",)}
+# what a packed file that is of use to us may be called
+USEFUL_EXTS = (*(ext for exts in _EXTS.values() for ext in exts), ".txt",
+               ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz")
 # first match wins: a page or a JSON reply may quote subtitle lines
 _TEXT_KINDS = tuple((kind, re.compile(pattern, re.I | re.M)) for kind, pattern in (
     ("smi", r"\A\s*(?:<!--[\s\S]*?-->\s*)?<sami\b"),
@@ -93,10 +97,12 @@ class _Damaged(Exception):
 
 def safe_name(raw):
     """A packed name as a plain relative path, or None when it must be
-    ignored: it points outside, is macOS noise, is absurdly long (parsing it
-    takes minutes), or holds bytes nobody could decode (lone surrogates, which segfault Kodi when handed to xbmcvfs)."""
+    ignored: it points outside, is macOS noise, is absurdly long, or holds
+    bytes nobody could decode (lone surrogates, which segfault Kodi when
+    handed to xbmcvfs)."""
     parts = [p for p in raw.replace("\\", "/").split("/") if p != "."]
-    if (len(raw) > MAX_NAME or not parts[-1:] or not parts[0] or ".." in parts or re.match(r"[a-z]:", parts[0], re.I)
+    if (len(raw) > MAX_NAME or not parts[-1:] or not parts[0] or ".." in parts
+            or re.match(r"[a-z]:", parts[0], re.I)
             or "__MACOSX" in parts or parts[-1].startswith("._")):
         return None
     try:
@@ -157,9 +163,12 @@ class _Unpacker:
         elif kind in _ARCHIVES and depth < MAX_ARCHIVES:
             data = self._whole(head, stream)
             folder = os.path.splitext(name)[0] + "/" if depth else ""
+            before = self.seen
             try:
                 for raw, entry in self._list(kind, name, data):
                     self._add_entry(folder, raw, entry, depth + 1)
+                if self.seen == before:     # Kodi does not say why it lists nothing
+                    self.reason = f"the {kind} archive is empty or cannot be opened"
             except _LimitExceeded:
                 raise
             except _Damaged as e:
@@ -170,22 +179,17 @@ class _Unpacker:
             self.reason = ("the site sent a page or a message instead of a subtitle"
                            if kind == "page" else "not a subtitle or a supported archive")
 
-    def _add_entry(self, folder, raw, entry, depth):
+    def _add_entry(self, folder, raw, stream, depth):
         self.seen += 1
         if self.seen > MAX_ENTRIES:
             raise _LimitExceeded
         name = safe_name(raw)
-        if not name:
-            return
-        self.entries.append(folder + name)
-        if not isinstance(entry, str):
-            self.add(folder + name, entry, depth)
-        elif os.path.isfile(entry):
-            with open(entry, "rb") as stream:
-                self.add(folder + name, stream, depth)
+        if name:
+            self.entries.append(folder + name)
+            self.add(folder + name, stream, depth)
 
     def _list(self, kind, name, data):
-        """(packed name, stream or backend path) of an archive's files."""
+        """(packed name, readable stream) of an archive's files, one at a time."""
         if kind == "zip":
             return _zip_entries(data)
         if kind == "tar":
@@ -197,10 +201,7 @@ class _Unpacker:
             return [(stem if ext.lower() in (".gz", ".bz2", ".xz") else base, stream)]
         if not self.backend:
             raise _Damaged(f"{kind} archives cannot be opened here")
-        found = self.backend(self._write("." + kind, data))
-        if not found:
-            raise _Damaged(f"Kodi could not open the {kind} archive")
-        return found
+        return self.backend(self._write("." + kind, data))
 
     def _read(self, stream, limit):
         data = stream.read(min(limit, self.left + 1))
@@ -226,7 +227,7 @@ class _Unpacker:
         stem, ext = os.path.splitext(name)
         if ext.lower() not in _EXTS[kind]:
             # ".720p" or ".chs" at the end of a bare name is no extension
-            if ext.lower() not in SUBTITLE_EXTS + (".idx", ".txt", ".bin"):
+            if ext.lower() not in USEFUL_EXTS + (".bin",):
                 stem = name
             ext = _EXTS[kind][0]
         path = self._write(ext.lower(), data)
@@ -257,18 +258,22 @@ class _Unpacker:
                 self.reason = "a VobSub .sub needs its .idx file"
 
 
-def unpack(downloaded, dest_dir, backend=None):
+def unpack(downloaded, parent, backend=None):
     """DownloadResult of a DownloadedFile; never raises on bad content.
 
     `files` are the packed names including folders, with the extension the
-    content calls for; `paths` are numbered files in dest_dir, which should
-    be empty. rar and 7z go through backend(path) -> [(name, path)], with
-    names relative to the archive's root. A local file among them is checked
-    like everything else; any other path is only listed.
+    content calls for; `paths` are numbered files in a new folder in `parent`,
+    which is removed again when there is no subtitle. Its name was never used
+    before: until it quits, Kodi remembers by path what a folder and, in
+    vfs.rar, an archive held, and would hand out an earlier download's files.
+
+    backend(path) opens a rar or 7z: it yields (name, stream) of each file,
+    names relative to the archive's root. A stream only needs read(size) and
+    is done with when the next one is asked for.
     """
-    os.makedirs(dest_dir, exist_ok=True)
-    before = set(os.listdir(dest_dir))
-    unpacker = _Unpacker(dest_dir, backend, len(downloaded.data))
+    os.makedirs(parent, exist_ok=True)
+    folder = tempfile.mkdtemp(dir=parent)
+    unpacker = _Unpacker(folder, backend, len(downloaded.data))
     name = safe_name(re.split(r"[\\/]", downloaded.filename)[-1]) or "subtitle"
     try:
         unpacker.add(name, io.BytesIO(downloaded.data), 0)
@@ -278,11 +283,10 @@ def unpack(downloaded, dest_dir, backend=None):
         unpacker.reason = "the archive holds too many files or unpacks to too much data"
     if unpacker.subs:
         return DownloadResult(files=list(unpacker.subs), paths=list(unpacker.subs.values()))
-    for path in (os.path.join(dest_dir, new) for new in set(os.listdir(dest_dir)) - before):
-        if os.path.isfile(path):  # a backend may have made folders of its own
-            os.remove(path)
-    return DownloadResult(INVALID_FILE, entries=unpacker.entries,
-                          reason=unpacker.reason or "no subtitle in the archive")
+    shutil.rmtree(folder, ignore_errors=True)
+    if unpacker.reason:
+        return DownloadResult(INVALID_FILE, unpacker.reason)
+    return DownloadResult(INVALID_FILE, "no subtitle in the archive", entries=unpacker.entries)
 
 
 # the start of a cue: "00:01:02,345 -->", "01:02.345 -->", "Dialogue: 0,0:01:02.34,"
@@ -295,11 +299,13 @@ def misfit(path, duration):
     of `duration` seconds do not belong together: cues go on after the end of
     the video, or stop long before it. None when they may fit. Credits have
     no cues, and a few cues (signs, forced subtitles) say nothing."""
+    if duration <= 0:
+        return None
     with open(path, "rb") as f:
         found = _CUE_RE.findall(_text(f.read()))
     times = sorted({int(h or h2 or 0) * 3600 + int(m or m2) * 60 + int(s or s2)
                     for h, m, s, h2, m2, s2 in found})
-    if len(times) < MIN_CUES or duration <= 0:
+    if len(times) < MIN_CUES:
         return None
     last = times[-3]    # the very last ones may be the translators' notes
     return times[-1] if not duration * MIN_COVERED <= last <= duration + LATE_CUES else None

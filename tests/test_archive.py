@@ -223,7 +223,7 @@ def test_path_traversal(tmp_path, name):
 def test_symlinks_and_devices(tmp_path):
     link = zipfile.ZipInfo("link.srt")
     link.external_attr = (stat.S_IFLNK | 0o777) << 16
-    assert run(tmp_path, "x.zip", make_zip((link, "/etc/passwd"))).files == []
+    assert run(tmp_path, "x.zip", make_zip((link, SRT))).files == []
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.FIFOTYPE):
@@ -251,6 +251,12 @@ def test_limits(tmp_path, monkeypatch):
     assert "too much" in run(tmp_path, "x.zip", big).reason
 
 
+def test_a_zip_of_too_many_entries_is_not_even_opened(tmp_path, monkeypatch):
+    data = make_zip(*((f"{n}.txt", b"") for n in range(archive.MAX_ENTRIES + 1)))
+    monkeypatch.setattr(zipfile, "ZipFile", lambda *a: pytest.fail("opened"))
+    assert "too many" in run(tmp_path, "x.zip", data).reason
+
+
 def test_lying_size_header(tmp_path):
     body = SRT + bytes(20 * 1024 * 1024)
     honest = make_zip(("a.srt", body))
@@ -276,32 +282,67 @@ def test_damaged_archives_never_raise(tmp_path):
 
 # ---- rar and 7z through the host ----
 
-def test_backend_listing(tmp_path):
-    listing = [("readme.txt", "rar://p/readme.txt"), ("S1/ep01.srt", "rar://p/S1/ep01.srt"),
-               ("__MACOSX/._ep01.srt", "rar://p/m"),
-               ("../up.srt", "rar://p/../up.srt"),
-               ("\udcd6\udcd0.srt", "rar://p/\udcd6\udcd0.srt")]  # as libarchive lists bad bytes
-    result = run(tmp_path, "pack.zip", RAR, lambda path: listing)
-    assert result.files == [] and result.entries == ["readme.txt", "S1/ep01.srt"]
-
-
-def test_backend_that_copies_files_out_gets_them_checked(tmp_path):
+def host(*entries, fails=False):
+    """A backend that yields these entries, as Kodi's File does: bytearrays."""
     def backend(path):
-        assert path.endswith(".7z") and read(path) == SEVENZIP
-        found = []
-        for name, data in (("page.srt", b"<html>"), ("a.txt", SRT)):
-            out = os.path.join(os.path.dirname(path), name)
-            with open(out, "wb") as f:
-                f.write(data)
-            found.append((name, out))
-        return found
-    assert run(tmp_path, "pack.rar", SEVENZIP, backend).files == ["a.srt"]
+        with open(path, "rb") as f:
+            assert f.read(2) in (RAR[:2], SEVENZIP[:2])
+        for name, data in entries:
+            yield name, io.BytesIO(bytearray(data))
+        if fails:
+            raise RuntimeError
+    return backend
+
+
+@pytest.mark.parametrize("head", [RAR, SEVENZIP])
+def test_backend_entries_are_checked_like_those_of_a_zip(tmp_path, head):
+    result = run(tmp_path, "pack.zip", head, host(
+        ("page.srt", b"<html>"), ("S1/a.txt", SRT), ("../up.srt", SRT), ("__MACOSX/._a.srt", SRT),
+        ("\udcd6\udcd0.srt", SRT)))      # as libarchive lists bad bytes
+    assert result.files == ["S1/a.srt"] and read(result.paths[0]) == SRT
+    result = run(tmp_path, "pack.rar", head, host(("readme.txt", b"noise"), ("S1/a.srt", b"")))
+    assert result.entries == ["readme.txt", "S1/a.srt"]
+
+
+def test_one_level_of_nesting_through_the_backend(tmp_path):
+    inner = make_zip(("E01.srt", SRT))
+    assert run(tmp_path, "x.rar", RAR, host(("S01.zip", inner))).files == ["S01/E01.srt"]
+    assert run(tmp_path, "x.zip", make_zip(("S01.rar", RAR)),
+               host(("E01.srt", SRT))).files == ["S01/E01.srt"]
+    assert run(tmp_path, "x.rar", RAR, host(("a.rar", RAR))).files == []
+
+
+def test_backend_limits(tmp_path, monkeypatch):
+    many = host(*((f"{n}.txt", b"") for n in range(archive.MAX_ENTRIES + 1)))
+    assert "too many" in run(tmp_path, "x.rar", RAR, many).reason
+    for limit in ("MAX_FILE_BYTES", "MAX_TOTAL_BYTES"):
+        with monkeypatch.context() as m:
+            m.setattr(archive, limit, 100)
+            m.setattr(archive, "MIN_ALLOWANCE", 100)
+            big = host(("ok.srt", SRT), ("a.srt", SRT + bytes(10 ** 5)))
+            assert "too much" in run(tmp_path, "x.rar", RAR, big).reason
 
 
 def test_backend_missing_or_failing(tmp_path):
+    """run() checks that nothing stays behind."""
     assert "rar" in run(tmp_path, "pack.rar", RAR).reason
-    assert "rar" in run(tmp_path, "pack.rar", RAR, lambda path: []).reason
-    assert run(tmp_path, "pack.rar", RAR, lambda path: 1 / 0).files == []
+    assert "rar" in run(tmp_path, "pack.rar", RAR, host()).reason
+    result = run(tmp_path, "pack.rar", RAR, host(("a.txt", b"x"), ("v.idx", IDX), fails=True))
+    assert "damaged" in result.reason and result.entries == []
+    assert run(tmp_path, "pack.rar", RAR, host(("a.srt", SRT), fails=True)).files == ["a.srt"]
+
+
+def test_every_download_gets_a_folder_of_its_own(tmp_path):
+    """vfs.rar answers from memory for a path it has seen before."""
+    seen = []
+
+    def backend(path):
+        seen.append(path)
+        yield from host(("a.srt", SRT))(path)
+
+    for _ in range(2):
+        assert unpack(DownloadedFile("a.rar", RAR), str(tmp_path), backend).status == OK
+    assert len({os.path.dirname(path) for path in seen}) == 2
 
 
 # ---- what older Pythons do not catch, and lengths ----
@@ -378,3 +419,27 @@ def test_misfit_ignores_a_closing_note_and_a_few_signs(tmp_path):
     assert archive.misfit(str(path), 6000) is None
     path.write_text("{1}{20}Hi")
     assert archive.misfit(str(path), 6000) is None
+
+
+def test_misfit_leaves_room_for_long_credits_and_few_signs(tmp_path):
+    path = tmp_path / "a.srt"
+    path.write_text(srt(*range(0, 4800, 50)))       # ends at 80 % of the video
+    assert archive.misfit(str(path), 6000) is None
+    path.write_text(srt(*range(0, 2000, 50)))       # 40 signs
+    assert archive.misfit(str(path), 6000) is None
+
+
+def test_misfit_reads_a_space_before_the_time(tmp_path):
+    path = tmp_path / "a.ass"
+    path.write_text(ass(*range(0, 3000, 50)).replace("Dialogue: 0,", "Dialogue: 0, "))
+    assert archive.misfit(str(path), 6000) == 2950
+
+
+@pytest.mark.parametrize("hours", ["999999999999", "9" * 5000])
+def test_misfit_passes_over_absurd_times(tmp_path, hours):
+    path = tmp_path / "a.srt"
+    absurd = f"\n1\n{hours}:00:00,000 --> {hours}:00:01,000\nx\n" * 60
+    path.write_text(srt(*range(0, 5900, 50)) + absurd)
+    assert archive.misfit(str(path), 6000) is None
+    path.write_text(srt(*range(0, 3000, 50)) + absurd)
+    assert archive.misfit(str(path), 6000) == 2950

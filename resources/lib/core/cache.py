@@ -19,11 +19,10 @@ import sqlite3
 import time
 from dataclasses import asdict
 
-from .http import noop_log
-from .models import MOVIE, subtitle_from_dict, work_from_dict
+from .models import MOVIE, noop_log, subtitle_from_dict, work_from_dict
 
 # Raise it when a table, WorkCandidate, SubtitleCandidate or ExternalId changes.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA = (
     "CREATE TABLE works (item_key TEXT, provider TEXT, work TEXT, confirmed INTEGER, saved REAL,"
     " PRIMARY KEY (item_key, provider))",

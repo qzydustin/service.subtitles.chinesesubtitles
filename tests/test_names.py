@@ -110,7 +110,7 @@ def test_numbering_forms(name, seasons, episodes):
 
 def test_bare_numbers_are_weak():
     found = parse("Show 13")
-    assert (found.episodes, found.weak, found.alt) == ((13,), {"episodes"}, ())
+    assert (found.episodes, found.weak, found.alt) == ((13,), True, ())
     assert parse("new.girl.117.hdtv").alt == ((1, 17),) and parse("Show.0307").alt == ((3, 7),)
     for name in ("Show.S01E13", "Show S2 - 05", "Show EP13"):
         assert not parse(name).weak and not parse(name).alt
@@ -121,8 +121,7 @@ def test_issues_mean_what_the_name_leaves_open():
     assert parse("进击的巨人 第二期 第05话").seasons == (2,)
     assert parse("葬送的芙莉莲 第二季 葬送のフリーレン 第2期").episodes == ()
     alone = parse("歌手2024.第03期.20240524")
-    assert (alone.episodes, alone.weak, alone.alt) == ((3,), {"episodes"}, ((3, None),))
-    assert alone.date == (2024, 5, 24)
+    assert (alone.episodes, alone.weak, alone.alt) == ((3,), True, ((3, None),))
 
 
 def test_parts_are_only_another_reading():
@@ -197,11 +196,6 @@ def test_titles_and_years(name, titles, year):
     assert (found.titles, found.year) == (titles, year)
 
 
-def test_a_year_before_the_episode_is_weak():
-    assert parse("Reply.1988.S01E20").weak == {"year"}
-    assert not parse("Doctor Who (2005) S01E20").weak and not parse("Dune.2021.1080p").weak
-
-
 def test_sequel():
     assert [parse(n).sequel for n in ("半泽直树2", "Ip Man 4", "Infernal Affairs II", "Friends",
         "Fast X")] \
@@ -219,6 +213,11 @@ def test_languages():
         "Movie.eng.cht"))
     assert not parse("Movie.chs").bilingual
     assert languages("繁體中文") == ("cht",) and languages("description") == ()
+
+
+def test_joined_words_are_one_bilingual_tag():
+    assert parse("X.简体中文&英文.srt").bilingual and parse("X.中文&英文.srt").bilingual
+    assert languages("English字幕") == ("eng",)
 
 
 def test_release():
@@ -248,11 +247,24 @@ def test_release():
     ("Movies/Inception (2010)/a1b2c3d4e5f6.mkv", ("Inception",), (), (), False),
     ("Movies/X/Arrival.mkv", ("Arrival",), (), (), False),
     ("", (), (), (), False),
+    # a hash is no title, a film named like a year has one
+    ("TV/某剧 S01/1234567890abcdef.WEB-DL.strm", ("某剧",), (1,), (), False),
+    ("m/1917.2019.1080p.mkv", ("1917",), (), (), False),
+    ("Season 1 Specials/05.ass", (), (1,), (5,), True),
 ])
 def test_paths(path, titles, seasons, episodes, special):
     found = parse_path(path)
     assert (found.titles, found.seasons, found.episodes, found.special) == (
         titles, seasons, episodes, special)
+
+
+@pytest.mark.parametrize("path, titles", [
+    ("/storage/emulated/0/Download/01.mkv", ()), ("/home/alice/Videos/01.mkv", ()),
+    ("smb://nas/share/电影/01.mkv", ()), ("nfs://192.168.1.5/volume1/video/01.mkv", ()),
+    ("D:\\Videos\\TV\\5.mkv", ()), ("/home/alice/TV Shows/Season 2/05.mkv", ()),
+    ("/home/alice/Videos/Show/Season 2/05.mkv", ("Show",))])
+def test_nothing_above_a_folder_for_all_videos_is_a_title(path, titles):
+    assert parse_path(path).titles == titles
 
 
 def test_a_folder_gives_the_year_with_its_title():
@@ -266,6 +278,10 @@ def test_a_folder_gives_the_year_with_its_title():
 ])
 def test_keys_of_one_title(a, b):
     assert key(a) == key(b)
+
+
+def test_a_roman_number_after_a_chinese_title():
+    assert key("无间道Ⅲ：终极无间") == key("无间道3 终极无间")
 
 
 def test_keys_of_other_titles():

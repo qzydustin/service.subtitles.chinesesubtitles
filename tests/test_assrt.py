@@ -93,6 +93,15 @@ def test_a_full_first_page_is_enough():
     assert len(it.search_subtitles(EPISODE, None, [])) == 15
 
 
+def test_a_whole_search_sends_three_requests_at_most():
+    it = provider(NOTHING, NOTHING, NOTHING)
+    it.search_subtitles(EPISODE, None, [])
+    for title in "xy":
+        it.search_subtitles(MediaContext(media_type=TV, title=title, season=1, episode=2), None, [])
+    assert [params["q"] for _, params, _ in it.calls] == [
+        "Breaking Bad S04E13", "Breaking Bad S04", "x S01E02"]
+
+
 def test_both_queries_merge_by_id():
     it = provider(load("search.json"), load("search.json"))
     assert [s.provider_subtitle_id for s in it.search_subtitles(EPISODE, None, [])] == \
@@ -106,7 +115,7 @@ def test_documented_rows():
     assert (first.download_ref, first.page_url) == (
         "594897",
         "https://assrt.net/sub/?searchword=big.brother.us.s17e26.720p.hdtv.x264-bajskorv")
-    assert (first.langs, first.bilingual, first.group) == ([], True, "人人影视YYeTs")
+    assert (first.langs, first.bilingual, first.group) == (["kor"], True, "人人影视YYeTs")
     assert (first.formats, second.formats) == (["sub"], ["srt"])
     assert (first.season, first.episode, first.is_pack) == (None, None, None)
     assert first.external_ids == []
@@ -119,9 +128,9 @@ def test_languages_from_flags_and_description():
 
 
 @pytest.mark.parametrize("flags, langs", [
-    (["dou", "jpn"], []), (["dou", "eng"], []), (["jpn"], ["jpn"]),
+    (["dou", "jpn"], ["jpn"]), (["dou", "eng"], ["eng"]), (["jpn"], ["jpn"]),
     (["dou", "chs", "eng"], ["chs", "eng"]), (["dou", "cht", "jpn"], ["cht", "jpn"])])
-def test_bilingual_without_a_named_chinese_half_is_unknown(flags, langs):
+def test_a_bilingual_flag_names_no_language(flags, langs):
     sub = one(lang={"langlist": {f"lang{flag}": True for flag in flags}})
     assert (sub.langs, sub.bilingual) == (langs, True if "dou" in flags else None)
 

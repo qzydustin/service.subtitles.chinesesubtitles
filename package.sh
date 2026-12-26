@@ -14,6 +14,10 @@ if [[ -z "${VERSION}" ]]; then
   echo "Failed to read version from addon.xml" >&2
   exit 1
 fi
+if [[ -n "$(git status --porcelain -- addon.xml resources)" ]]; then
+  echo "addon.xml or resources differ from the last commit; commit first" >&2
+  exit 1
+fi
 OUTPUT_DIR="dist"
 OUTPUT_FILE="${OUTPUT_DIR}/${ADDON_ID}-${VERSION}.zip"
 

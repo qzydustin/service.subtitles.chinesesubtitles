@@ -9,57 +9,26 @@ import xbmcgui
 import xbmcvfs
 
 from core.identity import make_id
-from core.matcher import (FOLDER_SEASON_RE, YEAR_TOKEN_RE, coverage, parse_filename,
-                          season_number)
 from core.models import (MOVIE, SCOPE_EPISODE, SCOPE_MOVIE, SCOPE_SERIES, SCOPE_UNKNOWN, TV,
                          MediaContext)
 from core.moviehash import movie_hash
+from core.names import one, parse, parse_path
 
 from .common import L, choose, jsonrpc, log
 
-GENERIC_FOLDERS = {"movie", "movies", "tv", "tvshows", "shows", "series",
-                   "video", "videos", "media", "download", "downloads", "新建文件夹"}
 STREAMS = ("http", "https", "plugin", "rtmp", "rtsp", "pvr", "upnp", "udp")
 WEBDAV = ("dav", "davs")     # folders that can be listed, with percent-encoded names
 
 
-def _hashlike(title):
-    """Release-name residue rather than a title: a hash blob ('bd26e8f2b1ee')
-    plus whatever tag stripping left beside it ('DL', '5') — digits somewhere
-    and no token that reads as a word (3+ letters, or any non-ASCII script)."""
-    return (any(c.isdigit() for c in title)
-            and not YEAR_TOKEN_RE.match(title)
-            and not any(t.isalpha() and (len(t) > 2 or not t.isascii())
-                        for t in title.split()))
-
-
-def _int(value):
-    return int(value) if value else None
-
-
-def from_filename(filename, folder):
-    """MediaContext for unscraped items: parse the release name; the parent
-    folder (one show per folder, season marker stripped) rescues hash-like
-    or empty filenames."""
-    stem = os.path.splitext(filename)[0]
-    parsed = parse_filename(stem)
-    if not parsed["title"] or _hashlike(parsed["title"]):
-        folder, season = folder.strip(), ""
-        m = FOLDER_SEASON_RE.search(folder)
-        if m:
-            season = season_number(m.group(1) or m.group(2) or m.group(3)) or ""
-            folder = folder[:m.start()].strip(" .-_")
-        outer = parse_filename(folder)
-        if outer["title"] and outer["title"].lower() not in GENERIC_FOLDERS:
-            parsed = {"title": outer["title"], "year": parsed["year"] or outer["year"],
-                      "season": parsed["season"] or outer["season"] or season,
-                      "episode": parsed["episode"]}
-    season, episode = _int(parsed["season"]), _int(parsed["episode"])
-    is_tv = season is not None or episode is not None
-    return MediaContext(TV if is_tv else None, parsed["title"], year=_int(parsed["year"]),
-                        season=season, episode=episode, video_filename=filename,
+def from_file(path):
+    """MediaContext of an unscraped file, by its name and those of its folders."""
+    name = parse_path(path)
+    season, episode = one(name.seasons), name.episodes[0] if name.episodes else None
+    is_tv = bool(name.seasons or name.episodes)
+    return MediaContext(TV if is_tv else None, " ".join(name.titles), year=name.year,
+                        season=season, episode=episode, video_filename=os.path.basename(path),
                         # "Title - 28" does not say whether 28 counts from season 1
-                        absolute_episode=episode if season is None else None, source="filename")
+                        absolute_episode=None if name.seasons else episode)
 
 
 def _unique_ids(tag, scope, **fields):
@@ -118,12 +87,12 @@ def current():
     # title (its label for non-library items)
     names = ("", filename, os.path.splitext(filename)[0])
     if not tvshow and not original and (title in names or urllib.parse.unquote(title) in names):
-        return from_filename(filename, os.path.basename(os.path.dirname(plain_path(path))))
+        return from_file(plain_path(path))
     year = tag.getYear() or None
     if not tvshow:
         # sites list bilingual titles, so both names matter
         return MediaContext(MOVIE, title or original, original, year=year, video_filename=filename,
-                            external_ids=_unique_ids(tag, SCOPE_MOVIE), source="kodi")
+                            external_ids=_unique_ids(tag, SCOPE_MOVIE))
     season, episode = tag.getSeason(), tag.getEpisode()
     episode = episode if episode > 0 else None
     season = season if season > 0 or (season == 0 and episode) else None
@@ -134,13 +103,12 @@ def current():
     ids += filter(None, (make_id(k, v, scope=SCOPE_SERIES, source="kodi", confidence=0.95)
                          for k, v in show.get("uniqueid", {}).items()
                          if k in ("imdb", "tmdb", "douban")))
-    named = coverage(filename)
-    absolute = named.episodes[0] if len(named.episodes) == 1 and not named.seasons \
-        and named.episodes[0] != episode else None
+    named = parse(filename)
+    absolute = None if named.seasons or one(named.episodes) == episode else one(named.episodes)
     return MediaContext(TV, tvshow, show.get("originaltitle", "").strip(),
                         year=show.get("year") or year, season=season, episode=episode,
                         absolute_episode=absolute, video_filename=filename,
-                        external_ids=ids, source="kodi")
+                        external_ids=ids)
 
 
 def with_hash(media):
@@ -167,23 +135,25 @@ def with_hash(media):
 def from_text(text, playing):
     """MediaContext for a title the user typed, which may carry a year and
     "S02E05". What it leaves out comes from the playing item."""
-    parsed = parse_filename(text)
+    name = parse(text)
     playing = playing or MediaContext()
-    season, episode = _int(parsed["season"]), _int(parsed["episode"])
-    is_tv = season is not None or episode is not None or playing.media_type == TV
-    return replace(
-        playing, media_type=TV if is_tv else playing.media_type,
-        title=parsed["title"] or text.strip(), original_title="", aliases=[],
-        year=_int(parsed["year"]), external_ids=[], source="user",
-        season=season if season is not None else playing.season,
-        episode=episode if episode is not None else playing.episode)
+    title, season, episode = " ".join(name.titles), one(name.seasons), one(name.episodes)
+    if name.weak:       # "The 100" is typed as a title, not as an episode
+        title, episode = text.strip(), None
+    typed = playing if season is episode is None else replace(
+        playing, media_type=TV, season=playing.season if season is None else season,
+        episode=playing.episode if episode is None else episode, absolute_episode=None)
+    if not title:
+        return typed
+    return replace(typed, title=title, original_title="", aliases=[], year=name.year,
+                   external_ids=[])
 
 
 def correct(media):
     """Let the user fix title, kind, year, season and episode; None on cancel."""
     dialog = xbmcgui.Dialog()
     kinds = {MOVIE: L(30721), TV: L(30722), None: L(30723)}
-    fixed = replace(media, external_ids=[], original_title="", aliases=[], source="user")
+    fixed = replace(media, external_ids=[], original_title="", aliases=[])
 
     def shown(value):
         return "—" if value is None else value

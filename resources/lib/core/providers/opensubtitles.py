@@ -8,15 +8,14 @@ import urllib.parse
 
 from ..http import MAX_FILE_BYTES, filename_from_headers, ok
 from ..identity import find, make_id
-from ..matcher import release_titles
+from ..matching import release_titles
 from ..models import (AUTH_FAILED, DOWNLOAD_UNAVAILABLE, FORMATS, MOVIE, NO_RESULTS, PARSE_ERROR,
                       RATE_LIMITED, SCOPE_EPISODE, SCOPE_MOVIE, SCOPE_SERIES, SCOPE_UNKNOWN, TV,
                       DownloadedFile, ExternalId, MediaContext, ProviderError, SubtitleCandidate)
 from .base import Capabilities, Provider
 
-VERSION = "2.0.0"
-USER_AGENT = f"ChineseSub v{VERSION}"  # the form the API asks for
-API_KEY = "xZAH8TxWCO6x1pmxgqI6tMhmneNNvYQd"  # the add-on's own consumer key; it identifies the program, not the user
+# the add-on's own consumer key: it identifies the program, not the user
+API_KEY = "xZAH8TxWCO6x1pmxgqI6tMhmneNNvYQd"
 API_HOST = "api.opensubtitles.com"
 VIP_HOST = "vip-api.opensubtitles.com"
 MAX_PAGES = 2
@@ -27,39 +26,40 @@ HEALTH_MEDIA = MediaContext(media_type=MOVIE, title="Interstellar", year=2014)
 HEALTH_IDS = [ExternalId("imdb", "tt0816692", SCOPE_MOVIE)]
 
 
-def _query(media, ids):
-    """Search parameters: ids when there are any, else the title."""
-    def by_id(prefix, *scopes):
+def _numbers(media):
+    return {key: value for key, value in (("season_number", media.season),
+                                          ("episode_number", media.episode)) if value is not None}
+
+
+def _by_id(media, ids):
+    """Search parameters for the ids, {} when none is of use."""
+    def of(prefix, *scopes):
         eid = find(ids, "imdb", *scopes) or find(ids, "tmdb", *scopes)
         # the API wants plain numbers without leading zeros
-        return {f"{prefix}{eid.namespace}_id": int(eid.value.lstrip("t"))} if eid else None
+        return {f"{prefix}{eid.namespace}_id": int(eid.value.lstrip("t"))} if eid else {}
 
-    numbers = {key: value for key, value in (("season_number", media.season),
-                                             ("episode_number", media.episode))
-               if value is not None}
+    if media.media_type != TV:
+        film = of("", SCOPE_MOVIE)
+        return film and {**film, "type": "movie"}
+    # the docs favour series id plus numbers, and an episode's own id sent alone
+    series, episode, numbers = of("parent_", SCOPE_SERIES), of("", SCOPE_EPISODE), _numbers(media)
+    if episode and not (series and len(numbers) == 2):
+        return episode
+    return series and {**series, **numbers}
+
+
+def _by_text(media):
+    """Search parameters for the title, {} without one."""
+    if not media.titles:
+        return {}
+    params = {"query": release_titles(media.titles)[0].lower()}
     if media.media_type == TV:
-        # the docs favour series id plus numbers, and an episode's own id sent alone
-        params, episode = by_id("parent_", SCOPE_SERIES), by_id("", SCOPE_EPISODE)
-        if episode and not (params and len(numbers) == 2):
-            params = episode
-        elif params:
-            params.update(numbers)
-    else:
-        params = by_id("", SCOPE_MOVIE)
-        if params:
-            params["type"] = "movie"
-    if not params:
-        params = {"query": [*release_titles(media.titles), media.video_filename][0].lower()}
-        if media.media_type == TV:
-            params.update(numbers, type="episode")
-        else:
-            if media.year:  # not for TV: the API compares the episode's year
-                params["year"] = media.year
-            if media.media_type == MOVIE:
-                params["type"] = "movie"
-    if media.movie_hash:
-        params["moviehash"] = media.movie_hash
-    return {**params, "languages": ",".join(sorted(LANGUAGES))}
+        return {**params, **_numbers(media), "type": "episode"}
+    if media.year:  # not for TV: the API compares the episode's year
+        params["year"] = media.year
+    if media.media_type == MOVIE:
+        params["type"] = "movie"
+    return params
 
 
 def _external_ids(details, source):
@@ -79,10 +79,12 @@ class OpenSubtitles(Provider):
     name = "opensubtitles"
     label = "OpenSubtitles"
     capabilities = Capabilities(id_namespaces=("imdb", "tmdb"), file_hash=True)
-    http_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, settings, *args, **kwargs):
+        # the form the API asks for
+        self.http_headers = {"User-Agent": f"ChineseSub v{settings.get('version', '')}",
+                             "Accept": "*/*"}
+        super().__init__(settings, *args, **kwargs)
         self._host, self._token = API_HOST, ""  # both change with a login
 
     @classmethod
@@ -131,11 +133,15 @@ class OpenSubtitles(Provider):
     # ---- search ----
 
     def search_subtitles(self, media, work, ids):
-        by_id, by_text = _query(media, ids), _query(media, [])
-        found = self._search(by_id)
-        if not found and by_text != by_id:  # not every entry is linked to its ids
-            found = self._search(by_text)
-        return found
+        """By id, then by text, since not every entry is linked to its ids."""
+        shared = {"languages": ",".join(sorted(LANGUAGES))}
+        if media.movie_hash:
+            shared["moviehash"] = media.movie_hash
+        for params in filter(None, (_by_id(media, ids), _by_text(media))):
+            found = self._search({**params, **shared})
+            if found:
+                return found
+        return []
 
     def _search(self, params):
         found = []

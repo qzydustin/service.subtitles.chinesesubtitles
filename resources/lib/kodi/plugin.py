@@ -5,26 +5,28 @@ Kodi fetches one complete listing per search (CGUIDialogSubtitles runs a
 CSubtitlesJob and assigns its finished items), so results cannot appear one
 provider at a time: they are returned together, grouped by provider.
 """
+import io
 import os
 import shutil
 import sys
-import tempfile
 import urllib.parse
 from datetime import timedelta
+from functools import lru_cache
+from types import SimpleNamespace
 
 import xbmc
 import xbmcgui
 import xbmcplugin
 import xbmcvfs
 
-from core import archive
+from core import archive, matching
 from core.autosave import fanout_names, playback_candidates, rename_map, writable
 from core.cache import media_key
 from core.handoff import HandoffSession, lan_address
-from core.matcher import VIDEO_EXTS
-from core.models import (AUTH_FAILED, CANCELLED, CHALLENGE_REQUIRED, DISABLED,
-                         DOWNLOAD_UNAVAILABLE, INVALID_FILE, LANGS, NETWORK_ERROR, NO_RESULTS,
-                         NOT_CONFIGURED, OK, RATE_LIMITED, UNDECIDED, build_label)
+from core.models import (AUTH_FAILED, CANCELLED, CHALLENGE_REQUIRED, DOWNLOAD_UNAVAILABLE,
+                         INVALID_FILE, LANGS, NETWORK_ERROR, NO_RESULTS, NOT_CONFIGURED, OK,
+                         PARSE_ERROR, RATE_LIMITED, UNDECIDED, MediaContext, build_label)
+from core.names import VIDEO_EXTS
 from core.providers.registry import PROVIDERS
 from core.service import Service
 
@@ -48,19 +50,23 @@ def canceller():
 # ---- search ----
 
 def search(text=None):
-    """Subtitles for the playing video, or for a title the user typed. What the
-    user says is remembered for the playing item, whatever title it is about."""
-    playing = media.current()
-    wanted = media.from_text(text, playing) if text else playing
-    if not wanted:
-        return []
+    """Subtitles for the playing video, or for a title the user typed. That is a
+    look-up apart, unless it names the playing item: then its works are to be
+    chosen again. Only the dialog's corrections are remembered."""
     cancelled = canceller()
     service = make_service(cancelled)
-    item = media_key(playing or wanted)
+    playing = media.current()
+    item = playing and media_key(playing)
+    wanted = playing and service.recall(item, playing)
     if text:
-        service.correct(item, wanted)
-    else:
-        wanted = service.recall(item, wanted)
+        typed = media.from_text(text, wanted)
+        if wanted and matching.means(typed, wanted):
+            service.cache.forget_works(item)
+        else:
+            item = media_key(typed)
+        wanted = typed
+    if not wanted:
+        return []
     if any(PROVIDERS[name].capabilities.file_hash for name in service.config.enabled):
         wanted = media.with_hash(wanted)
     while True:
@@ -72,6 +78,10 @@ def search(text=None):
             # when no site answered, the title is not what is wrong
             if report.subtitles or not report.answered:
                 return report.subtitles
+            found = [s for r in report.results for s in r.subtitles]
+            if matching.rank_subtitles(wanted, found, {}, service.config.enabled):
+                notify(L(30715))    # there are some, but the user's filters hide them
+                return []
         if not xbmcgui.Dialog().yesno(L(30720), L(30702)):
             return []
         wanted = media.correct(wanted)
@@ -89,15 +99,14 @@ def choose_work(works):
 def report_failures(report):
     """One passing note about providers that failed; the others' results stay."""
     failed = [f"{PROVIDERS[r.provider].label}: {status_text(r.status)}" for r in report.results
-              if r.status not in (OK, NO_RESULTS, UNDECIDED, DISABLED, NOT_CONFIGURED,
-                                  CANCELLED)]
+              if r.status not in (OK, NO_RESULTS, UNDECIDED, NOT_CONFIGURED)]
     if failed:
         notify("  ".join(failed))
 
 
 def list_subtitles(handle, subtitles):
     for sub in subtitles:
-        english = sub.langs == ["eng"]
+        english = sub.langs == ["eng"] and not sub.bilingual
         item = xbmcgui.ListItem(label="English" if english else "Chinese",
                                 label2=f"[{PROVIDERS[sub.provider].label}]{build_label(sub)}")
         item.setArt({"icon": str(max(0, min(5, round(sub.match_score / 20)))),
@@ -106,64 +115,34 @@ def list_subtitles(handle, subtitles):
         item.setProperty("hearing_imp", "true" if sub.hearing_impaired else "false")
         url = f"plugin://{ADDON_ID}/?" + urllib.parse.urlencode({
             "action": "download", "provider": sub.provider, "ref": sub.download_ref,
-            "title": sub.title, "page": sub.page_url})
+            "title": sub.title, "page": sub.page_url,
+            "season": "" if sub.season is None else sub.season})
         xbmcplugin.addDirectoryItem(handle=handle, url=url, listitem=item, isFolder=False)
 
 
 # ---- download ----
 
-def new_folder():
-    """An empty folder whose name was never used before. Until it quits, Kodi
-    remembers by path what a folder and, in vfs.rar, an archive held, and
-    would hand out the previous download's files."""
-    return tempfile.mkdtemp(dir=TEMP)
-
-
-def extract_archive(path):
-    """(name, path) of every file in a rar or 7z archive, names with their
-    folders, read through Kodi's vfs add-ons. What may be a subtitle is
-    copied out, so that core can check it like the content of a zip; the
-    rest keeps its vfs address and is only ever listed.
-
-    The packed sizes are not known beforehand (vfs.libarchive has no Stat),
-    so copying stops one byte past core's limits, which then refuses it."""
+def packed_files(path):
+    """Yield (name, readable stream) of every file in a rar or 7z archive,
+    names with their folders, read through Kodi's vfs add-ons. Those of no use
+    get an empty stream: vfs.rar unpacks a file whole when it is opened."""
     protocol = "rar" if path.lower().endswith(".rar") else "archive"
     root = f"{protocol}://{urllib.parse.quote_plus(path)}"
-
-    def walk(folder):
+    folders = [""]
+    for folder in folders:      # grows on the way
         dirs, files = xbmcvfs.listdir(f"{root}/{folder}".rstrip("/"))
-        yield from ((folder + f, f"{root}/{folder}{f}") for f in files)
-        for d in dirs:
-            if archive.safe_name(folder + d):
-                yield from walk(f"{folder}{d}/")
-
-    left = archive.MAX_TOTAL_BYTES + 1
-
-    def fetch(number, name, url):
-        nonlocal left
         # a name nobody could decode segfaults Kodi when handed back to it
-        if number >= archive.MAX_ENTRIES or not archive.safe_name(name) \
-                or not name.lower().endswith(archive.SUBTITLE_EXTS + (".idx",)):
-            return name, url
-        target = os.path.join(folder, str(number))
-        room = min(left, archive.MAX_FILE_BYTES + 1)
-        with xbmcvfs.File(url) as source, open(target, "wb") as out:
-            while room:
-                data = source.readBytes(min(room, 1 << 20))
-                if not data:
-                    break
-                out.write(data)
-                room -= len(data)
-                left -= len(data)
-        return name, target
-
-    folder = path + "_files"
-    os.makedirs(folder)
-    try:
-        return [fetch(n, *entry) for n, entry in enumerate(walk(""))]
-    except Exception as e:
-        log(f"vfs listing failed: {type(e).__name__}", xbmc.LOGWARNING)
-        return []
+        folders += [f"{folder}{d}/" for d in dirs if archive.safe_name(folder + d)]
+        for name in filter(archive.safe_name, (folder + f for f in files)):
+            if name.lower().endswith(archive.USEFUL_EXTS):
+                with xbmcvfs.File(f"{root}/{name}") as file:
+                    # Kodi sets aside as much memory as it is asked for; a size of 0
+                    # may only mean that the archive add-on does not know it
+                    size = file.size()
+                    yield name, SimpleNamespace(
+                        read=lambda limit: file.readBytes(min(limit, size or limit)))
+            else:
+                yield name, io.BytesIO()
 
 
 def download(params):
@@ -172,32 +151,41 @@ def download(params):
     os.makedirs(TEMP, exist_ok=True)
     video, cancelled = media.playing_path(), canceller()
     label = PROVIDERS[params["provider"]].label
-    result = make_service(cancelled).download(params["provider"], params["ref"], new_folder(),
-                                              extract_archive)
+    result = make_service(cancelled).download(params["provider"], params["ref"], TEMP,
+                                              packed_files)
     if cancelled():
         return ""
     page_url = result.page_url or params.get("page", "")
-    if page_url and config.flag("phone_download") and result.status in (
-            CHALLENGE_REQUIRED, RATE_LIMITED, AUTH_FAILED, DOWNLOAD_UNAVAILABLE):
-        reason = status_text(result.status, result.reason)
-        if not xbmcgui.Dialog().yesno(L(30210), L(30707) % (label, reason)):
+    # Not when an archive could be read and holds no subtitle (entries): it is the
+    # same from a phone. One that is damaged here may arrive whole there.
+    if page_url and config.flag("phone_download") and not result.entries and result.status in (
+            CHALLENGE_REQUIRED, RATE_LIMITED, AUTH_FAILED, DOWNLOAD_UNAVAILABLE, PARSE_ERROR,
+            INVALID_FILE):
+        if not xbmcgui.Dialog().yesno(L(30210), L(30707) % (label, explain(result))):
             return ""
         result = from_phone(params.get("title", ""), page_url)
         if not result:
             return ""
     if result.status != OK:
-        if result.status == INVALID_FILE and result.entries:
+        if result.entries:
             notify(L(30703) % ", ".join(result.entries[:5]))
         else:
-            notify(f"{label}: {status_text(result.status, result.reason)}")
+            notify(f"{label}: {explain(result)}")
         return ""
     # Kodi saves the subtitle for what plays now, which may be the next episode
     # after a slow download or a long look at a dialog
-    path = pick_file(result) if media.playing_path() == video else ""
+    season = int(params["season"]) if params.get("season") else None
+    path = pick_file(result, season) if media.playing_path() == video else ""
     if media.playing_path() != video:
         notify(L(30710))
         return ""
     return path
+
+
+def explain(result):
+    """What to show of a failed DownloadResult; the reason goes to the log."""
+    log(f"download: {result.status} {result.reason}")
+    return status_text(result.status)
 
 
 def from_phone(title, page_url):
@@ -209,16 +197,17 @@ def from_phone(title, page_url):
     playing = media.current()
     details = [title]
     if playing and playing.episode is not None:
-        details.insert(0, f"S{playing.season or 0:02d}E{playing.episode:02d}")
+        season = "" if playing.season is None else f"S{playing.season:02d}"
+        details.insert(0, f"{season}E{playing.episode:02d}")
     session = HandoffSession(address, playing.title if playing else title, details, page_url)
     strings = {key: L(30740 + n) for n, key in enumerate(
         ("heading", "scan", "network", "waiting", "receiving", "checking", "remaining", "cancel"))}
     received = []
 
     def check(file):
-        result = archive.unpack(file, new_folder(), extract_archive)
+        result = archive.unpack(file, TEMP, packed_files)
         if result.status != OK:
-            return status_text(result.status, result.reason)
+            return explain(result)
         received.append(result)
         return ""
 
@@ -232,39 +221,57 @@ def from_phone(title, page_url):
     return received[0] if received else None
 
 
-def pick_file(result):
-    """The file to load now; a pack's other episodes are saved on the way."""
+def pick_file(result, filed=None):
+    """Path of the file to load, "" when the user wants none. Along with one
+    that fits, a pack's other episodes are saved. `filed` is the season under
+    which the site lists the download."""
+    video = media.playing_path()
     paths = dict(zip(result.files, result.paths))
-    picked, others = match(result.files)
-    if picked is None and len(result.files) == 1:
+    fitting, others = match(result.files, video, filed)
+    duration = playing_time()
+
+    @lru_cache(maxsize=None)
+    def doubt(name):
+        """What speaks against a file, "" when nothing does."""
+        # a lone file is only left out when its name contradicts the video
+        elsewhere = name in others or not fitting and len(paths) == 1
+        reasons = [L(30714)] if elsewhere else []
+        last = archive.misfit(paths[name], duration)
+        if last is not None:
+            reasons.append(L(30713) % tuple(timedelta(seconds=int(t)) for t in (last, duration)))
+        return ", ".join(reasons)
+
+    if len(fitting) == 1 and not doubt(fitting[0]):
+        picked = fitting[0]
+    elif len(paths) == 1:
         picked = result.files[0]
-    if picked is None:
-        # nothing maps to the playing video with certainty: the user picks,
-        # and cancelling loads nothing rather than another episode
-        index = choose(L(30701), shown_names(result.files))
+        if not xbmcgui.Dialog().yesno(L(30711), L(30712) % doubt(picked)):
+            return ""
+    else:
+        # variants of one version, or a pack in which nothing fits for certain
+        names = sorted(fitting if len(fitting) > 1 else result.files, key=lambda n: doubt(n) != "")
+        index = choose(L(30701), [(f"[{doubt(name)}] " if doubt(name) else "") + shown
+                                  for name, shown in zip(names, shown_names(names))])
         if index is None:
             return ""
-        picked = result.files[index]
-    if not length_accepted(paths[picked]):
-        return ""
-    if others:
-        save_others({stem: paths[name] for name, stem in others.items()},
-                    fanout_folder(os.path.dirname(media.playing_path())))
+        picked = names[index]
+    if others and picked in fitting and config.flag("pack_distribute"):
+        save_others({others[name]: paths[name] for name in
+                     fanout_names(others, picked, preferred=preferred_languages())},
+                    fanout_folder(os.path.dirname(video)))
     return paths[picked]
 
 
-def length_accepted(path):
-    """Whether to load a subtitle whose times do not fit the length of the
-    video, a sign of another cut, another film or half a file."""
+def playing_time():
+    """Length of the video in seconds, 0 when it is unknown."""
     try:
-        duration = xbmc.Player().getTotalTime()
+        return xbmc.Player().getTotalTime()
     except RuntimeError:        # nothing plays any more
-        return True
-    last = archive.misfit(path, duration)
-    if last is None:
-        return True
-    clock = [str(timedelta(seconds=int(t))) for t in (last, duration)]
-    return xbmcgui.Dialog().yesno(L(30711), L(30712) % tuple(clock))
+        return 0
+
+
+def preferred_languages():
+    return tuple(config.languages()) or LANGS
 
 
 def shown_names(names):
@@ -281,37 +288,21 @@ def fanout_folder(video_folder):
     return xbmcvfs.translatePath("special://subtitles") if mode == 1 else video_folder
 
 
-def match(files):
-    """(the file that fits the playing video, {file: video name} of a pack's
-    files for other episodes); (None, {}) when no confident pick exists.
-
-    The first one is not copied by us: Kodi stores it under the
-    player's own subtitle settings. When several variants fit the video
-    (简/繁/双语 twins) the user chooses one, and the same variant goes to the
-    other episodes.
-    """
-    path = media.playing_path()
+def match(files, path, filed=None):
+    """(files for the video at `path`, best first; {file: video name} of those
+    for the other videos in its folder). Files that cannot be placed with
+    certainty are in neither."""
     video_folder, stem = os.path.dirname(path), os.path.splitext(media.file_name(path))[0]
-    if not stem:
-        return None, {}
+    if not stem:    # nothing plays any more, so no name contradicts it
+        return files, {}
     siblings = []
     if path.split("://")[0] not in media.STREAMS:
         siblings = [os.path.splitext(f)[0] for f in file_names(video_folder)
                     if f.lower().endswith(VIDEO_EXTS)]
-    playing = media.current()
-    mapping = rename_map(files, stem, siblings, season=playing and playing.season)
-    preferred = tuple(config.languages()) or LANGS
-    fitting = playback_candidates(mapping, stem, preferred=preferred)
-    if not fitting:
-        return None, {}
-    picked = fitting[0]
-    if len(fitting) > 1:
-        index = choose(L(30701), shown_names(fitting))
-        picked = fitting[index or 0]    # cancelling keeps the best-ranked one
-    if not config.flag("pack_distribute"):
-        return picked, {}
-    return picked, {name: mapping[name] for name in
-                    fanout_names(mapping, picked, video_stem=stem, preferred=preferred)}
+    playing = media.current() or MediaContext()
+    mapping = rename_map(files, stem, siblings, playing.season, playing.episode, filed)
+    fitting = playback_candidates(mapping, stem, preferred=preferred_languages())
+    return fitting, {name: target for name, target in mapping.items() if name not in fitting}
 
 
 def file_names(folder):

@@ -33,7 +33,8 @@ def choose(title, options):
 
 
 def status_text(status, reason=""):
-    """A core status in the user's language, with the site's own words if any."""
+    """A core status in the user's language. The reason is in English: it is for
+    the health check, whose text goes into bug reports, and otherwise for the log."""
     text = L(STATUS_STRINGS[status])
     return f"{text} ({reason})" if reason else text
 

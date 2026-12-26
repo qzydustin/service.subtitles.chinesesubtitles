@@ -296,12 +296,24 @@ msgid "The video has changed, so this subtitle was not loaded."
 msgstr "视频已经切换，没有加载这个字幕。"
 
 msgctxt "#30711"
-msgid "Length does not match"
-msgstr "时长不匹配"
+msgid "This subtitle may not fit"
+msgstr "字幕可能不匹配"
 
 msgctxt "#30712"
-msgid "The last line of this subtitle is at %s, but the video runs %s. It may be for another version. Use it anyway?"
-msgstr "字幕的最后一句在 %s，影片长 %s，可能不是同一个版本。仍要使用吗？"
+msgid "This subtitle may not fit (%s). Use it anyway?"
+msgstr "这个字幕可能不匹配（%s）。仍要使用吗？"
+
+msgctxt "#30713"
+msgid "last line at %s, video runs %s"
+msgstr "最后一句在 %s，影片长 %s"
+
+msgctxt "#30714"
+msgid "for another episode"
+msgstr "属于其他集"
+
+msgctxt "#30715"
+msgid "Subtitles were found, but your filters hide all of them."
+msgstr "找到了字幕，但都被你的筛选条件隐藏了。"
 
 msgctxt "#30720"
 msgid "Correct the details"

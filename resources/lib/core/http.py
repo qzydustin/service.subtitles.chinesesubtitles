@@ -13,7 +13,7 @@ import requests
 from urllib3.exceptions import HTTPError, ReadTimeoutError
 
 from .models import (AUTH_FAILED, CANCELLED, NETWORK_ERROR, PARSE_ERROR, RATE_LIMITED, TIMEOUT,
-                     ProviderError)
+                     ProviderError, noop_log)
 
 UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
@@ -27,10 +27,6 @@ MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 64 * 1024 * 1024
 
 
-def noop_log(message):
-    """Default logger; every core entry point accepts a `log` callable."""
-
-
 class Budget:
     """Time and request allowance of one task, shared with its canceller."""
 
@@ -39,11 +35,8 @@ class Budget:
         self.requests = requests
         self._cancelled = cancelled or threading.Event()
 
-    def cancel(self):
-        self._cancelled.set()
-
     def extend(self, deadline):
-        """Move the deadline (of time.monotonic) back, never forward."""
+        """Make the deadline (of time.monotonic) later, never earlier."""
         self.deadline = max(self.deadline, deadline)
 
     def remaining(self):
@@ -137,9 +130,6 @@ class HttpClient:
 
     def get(self, url, **kwargs):
         return self.request("GET", url, **kwargs)
-
-    def post(self, url, **kwargs):
-        return self.request("POST", url, **kwargs)
 
     def request(self, method, url, params=None, json=None, headers=None, auth=None,
                 max_bytes=MAX_PAGE_BYTES):

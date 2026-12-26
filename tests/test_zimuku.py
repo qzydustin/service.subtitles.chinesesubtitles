@@ -7,12 +7,12 @@ import urllib.parse
 import pytest
 from .test_captcha_solvers import bmp_with_digits
 
-from core.http import Budget, Response
+from core.http import Budget, Response, filename_from_headers
 from core.identity import shareable
 from core.models import (AUTH_FAILED, CHALLENGE_REQUIRED, DOWNLOAD_UNAVAILABLE, MOVIE,
                          NETWORK_ERROR, OK, PARSE_ERROR, SCOPE_MOVIE, SCOPE_SEASON, SCOPE_UNKNOWN,
                          TIMEOUT, TV, MediaContext, ProviderError, WorkCandidate)
-from core.providers.zimuku import Zimuku, _count, _flag, _is_page
+from core.providers.zimuku import Zimuku, ZimukuSolver, _count, _flag, _is_page
 
 SITE = "https://zimuku.org"
 FORM = '<input type="text" name="q">'
@@ -72,66 +72,73 @@ class SearchHttp(FakeHttp):
     def get(self, url, **kwargs):
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
         assert query["chost"] == ["zimuku.org"]
-        first = "p" not in query
-        if first:
-            self.queries.append(query["q"][0])
-        self.pages = {url: FORM + (self.results.get(query["q"][0], "") if first else "")}
+        self.queries.append(query["q"][0])
+        self.pages = {url: FORM + self.results.get(query["q"][0], "")}
         return super().get(url, **kwargs)
 
 
 def search(media, results):
+    """(the works that each query found, the queries)."""
     provider = make({})
     provider.http = SearchHttp(results)
-    return provider.discover_works(media, []), provider.http
+    return list(provider.discover_works(media, [])), provider.http.queries
 
 
 # ---- discovery ----
 
 def test_ladder_goes_from_precise_to_loose():
     media = MediaContext(MOVIE, "小丑回魂", "It", year=2017)
-    works, http = search(media, {"It": item(5, "小丑回魂 It (2017)")})
-    assert http.queries == ["小丑回魂 It 2017", "小丑回魂 It", "小丑回魂", "It"]
-    assert [(w.provider_work_id, w.year, w.season, w.media_type) for w in works] == \
-        [("5", 2017, None, None)]
+    lists, queries = search(media, {"It": item(5, "小丑回魂 It (2017)")})
+    assert queries == ["小丑回魂 It 2017", "小丑回魂 It", "小丑回魂", "It"]
+    assert [[(w.provider_work_id, w.year, w.season, w.media_type) for w in works]
+            for works in lists] == [[], [], [], [("5", 2017, None, None)]]
+    many = MediaContext(MOVIE, "a", "b", year=2000, aliases=list("cdef"))
+    assert search(many, {})[1] == ["a b 2000", "a b", "a", "b"]
 
 
-def test_ladder_passes_over_a_rung_with_only_other_seasons():
-    # the site dates each season by its own year, so the series' year finds season 1
-    media = MediaContext(TV, "黑帮领地", "MobLand", year=2025, season=2, episode=1)
+def test_the_season_of_a_row_is_what_it_states():
+    media = MediaContext(TV, "黑帮领地", "MobLand", season=2, episode=1)
     second = item(2, "黑帮领地 第二季 MobLand Season 2 (2026)", "//zimuku.org/subs/{}.html")
-    works, http = search(media, {"黑帮领地 MobLand 2025": item(1, "黑帮领地 MobLand (2025)"),
-                                 "黑帮领地 MobLand": item(1, "黑帮领地 MobLand (2025)") + second})
-    assert http.queries == ["黑帮领地 MobLand 2025", "黑帮领地 MobLand"]
-    # unmarked is season 1 by the site's convention, but its type is not stated
-    assert [(w.provider_work_id, w.season, w.media_type) for w in works] == \
-        [("1", 1, None), ("2", 2, TV)]
-    assert not any("季" in q or "S02" in q for q in http.queries)
+    lists, queries = search(media, {
+        "黑帮领地 MobLand": item(1, "黑帮领地 MobLand (2025)") + second})
+    assert [(w.provider_work_id, w.season, w.media_type) for w in lists[0]] == \
+        [("1", None, None), ("2", 2, TV)]
+    assert not any("季" in q or "S02" in q for q in queries)    # it matches other seasons too
 
 
-def test_search_reads_at_most_three_pages_and_drops_repeats():
-    urls = [f"{SITE}/search?q=x&chost=zimuku.org{p}" for p in ("", "&p=2", "&p=3", "&p=4")]
-    provider = make({u: item(n, f"Show {n}") + item(0, "Show 0") for n, u in enumerate(urls)})
-    assert [w.provider_work_id for w in provider._search("x")] == ["0", "1", "2"]
-    assert provider.http.urls == urls[:3]
+def page(number, following=None):
+    """A result page with a work of its own and one that they all repeat."""
+    more = f'<a href="/search?q=x&chost=zimuku.org&p={following}">next</a>' if following else ""
+    return FORM + item(number, f"Show {number}") + item(0, "Show 0") + more
 
 
-def test_search_stops_when_the_site_repeats_a_page():
-    urls = [f"{SITE}/search?q=x&chost=zimuku.org{p}" for p in ("", "&p=2", "&p=3")]
-    provider = make({u: item(1, "Show") for u in urls})
-    assert len(provider._search("x")) == 1 and provider.http.urls == urls[:2]
+QUERY = f"{SITE}/search?q=x&chost=zimuku.org"
+
+
+def test_search_follows_the_pages_that_are_linked():
+    provider = make({QUERY: page(1, 2), QUERY + "&p=2": page(2)})
+    assert [w.provider_work_id for w in provider._search("x")] == ["1", "0", "2"]
+    assert provider.http.urls == [QUERY, QUERY + "&p=2"]
+    provider = make({QUERY: page(1)})
+    assert len(provider._search("x")) == 2 and provider.http.urls == [QUERY]
+
+
+def test_three_pages_of_a_query_and_six_of_a_search():
+    provider = make({QUERY: page(1, 2), **{f"{QUERY}&p={n}": page(n, n + 1) for n in (2, 3, 4)}})
+    assert len(provider._search("x")) == 4 and len(provider.http.calls) == 3
+    provider._search("x")
+    assert provider._search("x") == [] and len(provider.http.calls) == 6
 
 
 @pytest.mark.parametrize("second", [(502, "bad gateway"), "<p>maintenance</p>"])
 def test_a_failing_later_page_keeps_the_first(second):
-    url = f"{SITE}/search?q=x&chost=zimuku.org"
-    assert len(make({url: item(1, "Show"), url + "&p=2": second})._search("x")) == 1
+    assert len(make({QUERY: page(1, 2), QUERY + "&p=2": second})._search("x")) == 2
 
 
 def test_an_unknown_search_page_is_not_no_results():
-    url = f"{SITE}/search?q=x&chost=zimuku.org"
-    assert make({url: FORM})._search("x") == []
+    assert make({QUERY: FORM})._search("x") == []
     with pytest.raises(ProviderError) as e:
-        make({url: "<p>maintenance</p>"})._search("x")
+        make({QUERY: "<p>maintenance</p>"})._search("x")
     assert e.value.status == PARSE_ERROR
 
 
@@ -166,9 +173,8 @@ def test_rows():
     assert (episode.formats, episode.group, episode.downloads) == (
         ["srt", "ass", "ssa"], "YYeTs字幕组", 11000)
     assert (pack.langs, pack.bilingual, pack.formats, pack.group) == (["cht"], False, [], "")
-    assert (pack.season, pack.downloads) == (4, 1464)
-    # the page's season must not overrule a name that says otherwise
-    assert (stray.season, stray.langs, stray.bilingual, stray.downloads) == (None, [], None, None)
+    assert pack.downloads == 1464 and pack.season is None     # work.season has the page's
+    assert (stray.langs, stray.bilingual, stray.downloads) == ([], None, None)
 
 
 def test_a_chosen_film_gives_its_ids_the_film_scope():
@@ -205,6 +211,19 @@ def test_count():
 
 
 # ---- firewall ----
+
+@pytest.mark.parametrize("digit, dark, shift", [
+    ("1", ((7, 8), (10, 20)), -1), ("4", ((12, 8), (12, 19)), 1)])
+def test_a_one_or_a_four_moves_the_digits_after_it(monkeypatch, digit, dark, shift):
+    solver, seen = ZimukuSolver(bmp_with_digits([(0, (2, 5))])), []
+    monkeypatch.setattr(solver, "_is_foreground", lambda x, y: seen.append(x)
+                        or (x, y) in dark)
+    assert solver.recognize()[0] == digit and seen[9] == solver.CHAR_WIDTH + 10 + shift
+
+
+def test_requests_are_spaced():
+    assert Zimuku({}, Budget(1)).http.interval == 0.5
+
 
 def test_challenge_is_answered_and_the_page_read_again():
     provider = make({WORK_URL: [(404, CHALLENGE), fixture("work_tv.html")]})
@@ -293,11 +312,26 @@ def test_microdvd_is_a_file():
     assert not _is_page(Response(200, {}, b"{1}{25}Hello", ""))
 
 
+def test_a_line_that_limits_requests_is_passed_over():
+    provider = lines((429, ""), (200, SRT))
+    assert provider.download("7").data == SRT
+
+
+def test_names_of_downloaded_files():
+    named = filename_from_headers
+    assert named('attachment; filename="a.srt"') == "a.srt"
+    assert named("attachment; filename*=UTF-8''%E4%B8%AD.srt") == "中.srt"
+    latin1 = 'attachment; filename="' + "猫眼.rar".encode("utf-8").decode("latin-1") + '"'
+    assert named(latin1) == "猫眼.rar"
+    assert named('attachment; filename="caf\xe9.srt"') == "caf\xe9.srt"
+    assert named(None, url="http://x/y/sub.zip") == "sub.zip" and named(None) is None
+    assert named(None, url="http://x/", default="f.bin") == "f.bin"
+
+
 # ---- health ----
 
 def test_health_check_fetches_no_file():
     provider = make({f"{SITE}/search?q=Interstellar&chost=zimuku.org": item(32225, "Interstellar"),
-                     f"{SITE}/search?q=Interstellar&chost=zimuku.org&p=2": FORM,
                      f"{SITE}/subs/32225.html": fixture("work_tv.html"),
                      f"{SITE}/detail/13028.html": DETAIL_PAGE, DLD: DLD_PAGE})
     assert [(s.stage, s.status) for s in provider.health_check()] == [
@@ -317,7 +351,7 @@ def live():
 @pytest.mark.live
 def test_live_season_search_page_and_rows(live):
     media = MediaContext(TV, "绝命毒师", "Breaking Bad", year=2008, season=4, episode=13)
-    work = next(w for w in live.discover_works(media, []) if w.season == 4)
+    work = next(w for works in live.discover_works(media, []) for w in works if w.season == 4)
     work = live.verify_work(work)
     subs = live.search_subtitles(media, work, [])
     print(work, len(subs), subs[0])

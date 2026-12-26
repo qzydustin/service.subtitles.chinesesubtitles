@@ -305,4 +305,4 @@ def test_stored_models_match_the_schema_version():
     """When this fails, raise SCHEMA_VERSION (old rows no longer load) and update the checksum."""
     names = [[f.name for f in dataclasses.fields(m)]
              for m in (WorkCandidate, SubtitleCandidate, ExternalId)]
-    assert (SCHEMA_VERSION, zlib.crc32(repr(names).encode())) == (2, 3822993103)
+    assert (SCHEMA_VERSION, zlib.crc32(repr(names).encode())) == (3, 2009435934)

@@ -32,8 +32,8 @@ class Fake(Provider):
 
     def discover_works(self, media, ids):
         self._count("discover")
-        return [WorkCandidate(self.name, str(n), title, year=year, external_ids=list(self.ids))
-                for n, (title, year) in enumerate(self.works)]
+        return [[WorkCandidate(self.name, str(n), title, year=year, external_ids=list(self.ids))
+                 for n, (title, year) in enumerate(self.works)]]
 
     def search_subtitles(self, media, work, ids):
         self._count(("search", work and work.provider_work_id, tuple(i.value for i in ids)))
@@ -213,7 +213,7 @@ def test_a_text_search_is_repeated_with_the_original_title(run):
     s = run(("a", {}), ("b", {"capabilities": Capabilities(), "search_subtitles":
                               lambda self, media, *rest: seen.append(media.original_title) or []}))
     search(s, MediaContext(MOVIE, "星际穿越", year=2014))
-    assert seen == ["", "interstellar"]
+    assert seen == ["", "Interstellar"]
 
 
 def by_year(ids):
@@ -353,38 +353,14 @@ def pick(year, asked):
     return choose
 
 
-def typed(s, title, choose, playing=FILM, **fields):
-    """What kodi.plugin does with a title the user typed while something plays."""
-    media = dataclasses.replace(playing, title=title, external_ids=[], source="user", **fields)
-    s.correct(media_key(playing), media)
-    return search(s, media, choose, playing)
-
-
-def test_a_typed_search_undoes_a_wrong_pick_of_the_playing_item(run):
-    asked, playing = [], dataclasses.replace(FILM, year=2005)
-    s = run(("a", REMAKES))
-    search(s, playing, pick(1998, asked))
-    report = typed(s, "某片", pick(2012, asked), playing, year=None)
-    assert len(asked) == 2 and report.results[0].work.year == 2012
-    report = search(s, playing, pick(1998, asked))      # also without the correction
-    assert len(asked) == 2 and report.results[0].work.year == 2012
-
-
-def test_the_same_typed_search_asks_once(run):
+def test_every_correction_lets_the_work_be_chosen_again(run):
+    """Also one with the same details, for the work may be what is wrong."""
     asked = []
     s = run(("a", REMAKES))
-    for _ in range(3):
-        report = typed(s, "某片", pick(2012, asked))
-    assert len(asked) == 1 and report.results[0].work.year == 2012
-    assert s.fakes["a"].calls.count("discover") == 1
-
-
-def test_choosing_the_work_again(run):
-    asked = []
-    s = run(("a", REMAKES))
-    search(s, FILM, pick(1998, asked))
-    s.cache.forget_works(media_key(FILM))
-    assert search(s, FILM, pick(2012, asked)).results[0].work.year == 2012 and len(asked) == 2
+    for year in (1998, 2012, 1998):
+        s.correct(media_key(FILM), FILM)
+        assert search(s, FILM, pick(year, asked)).results[0].work.year == year
+    assert len(asked) == 3
 
 
 def test_a_correction_holds_for_every_episode(run):
@@ -401,7 +377,7 @@ def test_a_correction_holds_for_every_episode(run):
 
 
 @pytest.mark.parametrize("change, kept", [
-    ({}, True), ({"title": "INTERSTELLAR"}, True), ({"year": None}, True), ({"year": 2010}, False),
+    ({}, True), ({"year": None}, False), ({"year": 2010}, False),
     ({"title": "Gravity"}, False), ({"media_type": TV}, False), ({"season": 2}, False)])
 def test_a_correction_without_news_costs_no_ids(run, change, kept):
     s, media = run(), dataclasses.replace(MEDIA, external_ids=[imdb(816692, "kodi")])
@@ -509,7 +485,7 @@ def test_a_hit_with_a_known_id_vouches_for_its_other_ids(run):
 
 
 @pytest.mark.parametrize("title, original, seen", [
-    ("鱿鱼游戏", "오징어 게임", ["오징어 게임", "squid game"]),
+    ("鱿鱼游戏", "오징어 게임", ["오징어 게임", "Squid Game"]),
     ("鱿鱼游戏", "Squid Game", ["Squid Game"]),
     ("Squid Game", "", [""])])
 def test_only_a_new_latin_title_is_worth_a_second_text_search(run, title, original, seen):
@@ -602,6 +578,25 @@ def test_an_answer_helps_the_other_sites_at_once(run):
     assert (work.year, chosen, len(asked)) == (2012, True, 1)
 
 
+def test_an_answer_settles_a_site_that_states_no_years(run):
+    asked = []
+    s = run(("a", REMAKES), ("b", {"works": [("某片 Something", None), ("某片", 1950)]}),
+            ("c", {"works": [("某片", None), ("某片", None)]}))
+    playing = dataclasses.replace(FILM, year=2005)      # so that nothing is likely yet
+    report = search(s, playing, pick(2012, asked))
+    assert statuses(report) == {"a": OK, "b": OK, "c": UNDECIDED} and len(asked) == 1
+
+
+def test_a_later_season_without_a_mark_is_asked_about(run):
+    """Seasons with names of their own, as sites list 鬼灭之刃: the user knows which it is."""
+    works = [("鬼灭之刃 游郭篇", 2021), ("鬼灭之刃", 2019), ("鬼灭之刃 锻刀村篇", 2023)]
+    asked, media = [], MediaContext(TV, "鬼灭之刃", year=2019, season=3, episode=5)
+    s = run(("a", {"works": works, "search_subtitles": lambda self, *args: [
+        SubtitleCandidate("a", "1", "鬼灭之刃 第05集")]}))
+    report = search(s, media, pick(2023, asked))
+    assert len(asked) == 1 and set(asked[0]) == {2019, 2021, 2023} and report.subtitles
+
+
 def test_a_list_that_fails_after_a_second_search_is_not_asked_about_again(run):
     asked = []
     s = run(("a", {"works": [("某片 Something (2005)", 2005)], "ids": [IMDB]}),
@@ -617,6 +612,42 @@ def test_no_question_after_cancelling(run):
     s = run(("a", REMAKES), log=lines.append,
             cancelled=lambda: any("undecided" in line for line in lines))
     assert statuses(search(s, FILM, lambda works: pytest.fail("asked"))) == {"a": UNDECIDED}
+
+
+SPIN_OFF = {"works": [("某片中的科学 The Science of Something", 2012)]}
+
+
+@pytest.mark.parametrize("other, questions", [
+    ({"works": [("某片 Something (2012)", 2012)]}, 0), ({"works": []}, 1), (SPIN_OFF, 1)])
+def test_a_longer_title_is_only_offered_while_no_site_has_the_work(run, other, questions):
+    asked = []
+    s = run(("a", other), ("b", SPIN_OFF))
+    search(s, FILM, lambda works: asked.append(works))
+    assert len(asked) == questions
+
+
+def test_works_of_the_same_title_are_asked_about_although_a_site_has_decided(run):
+    asked = []
+    s = run(("a", {"works": [("某片 Something", None)]}), ("b", REMAKES))
+    search(s, FILM, pick(2012, asked))
+    assert asked == [[1998, 2012]]
+
+
+SEASONS = [("葬送的芙莉莲", 2023), ("葬送的芙莉莲 第二季", 2026)]
+SEASON_PAGES = {"works": SEASONS, "verify_work": lambda self, work: dataclasses.replace(
+    work, media_type=TV, season=2 if "季" in work.title else None)}
+
+
+@pytest.mark.parametrize("year", [2023, 2026])
+def test_the_question_and_its_answer_agree_on_what_is_one_work(run, year):
+    """A row that was not offered, because another site lists the same, is taken with it."""
+    asked = []
+    s = run(("a", SEASON_PAGES), ("b", SEASON_PAGES))
+    for episode in (28, 3):
+        media = MediaContext(TV, "葬送的芙莉莲", episode=episode)
+        report = search(s, media, pick(year, asked))
+        assert [r.work.year for r in report.results] == [year, year]
+    assert len(asked) == 1 and len(asked[0]) == 2
 
 
 def test_an_index_outside_the_question_is_no_answer(run):
@@ -654,9 +685,20 @@ def test_the_next_query_is_only_made_while_no_work_is_likely(run, lists, made, s
     assert [c for c in s.fakes["a"].calls if c[0] == "query"] == [("query", n) for n in range(made)]
 
 
+def test_a_failing_later_query_keeps_what_the_earlier_ones_found(run):
+    def discover(self, media, ids):
+        yield [WorkCandidate(self.name, "1", title) for title in self.first]
+        raise ProviderError(NETWORK_ERROR)
+
+    s = run(("a", {"discover_works": discover, "first": ["星际穿越 特辑"]}),
+            ("b", {"discover_works": discover, "first": ["星际迷航"]}))
+    # ... unless they found nothing that can be meant
+    assert statuses(search(s, MEDIA)) == {"a": UNDECIDED, "b": NETWORK_ERROR}
+
+
 def test_a_cut_off_page_ends_a_stopped_provider(run):
     def verify(self, work):
-        self.http.budget.cancel()
+        self.http.budget._cancelled.set()
         raise ProviderError(NETWORK_ERROR)
 
     s = run(("a", {**REMAKES, "verify_work": verify}))
@@ -706,13 +748,32 @@ def test_a_new_title_is_only_for_text_searches_that_found_nothing(run):
 
 def test_an_id_found_elsewhere_saves_the_question(run):
     def discover(self, media, ids):
-        works = Fake.discover_works(self, media, ids)
-        return works[1:] if ids else works
+        works, = Fake.discover_works(self, media, ids)
+        return [works[1:] if ids else works]
 
     s = run(("a", {"works": [("某片 Something (2012)", 2012)], "ids": [IMDB]}),
             ("b", {**REMAKES, "capabilities": BY_ID, "discover_works": discover}))
     report = search(s, FILM, lambda works: pytest.fail("asked"))
     assert statuses(report) == {"a": OK, "b": OK} and report.results[1].work.year == 2012
+
+
+def test_a_second_search_only_has_what_the_first_had_not(run):
+    seen = []
+
+    def by_text(self, media, work, ids):
+        seen.append((media.titles, [i.value for i in ids]))
+        return []
+
+    caps = {"capabilities": Capabilities(id_namespaces=("imdb", "tmdb")),
+            "search_subtitles": by_text}
+    tmdb = identity.make_id("tmdb", 157336, scope=SCOPE_MOVIE, confidence=.95, source="kodi")
+    media = MediaContext(MOVIE, "星际穿越", year=2014, external_ids=[tmdb])
+    s = run(("a", {"ids": [IMDB]}), ("b", caps))
+    search(s, media)
+    assert seen == [(["星际穿越"], ["157336"]), (["Interstellar"], ["tt0816692"])]
+    # the next search has it all from the start
+    search(s, media)
+    assert len(seen) == 3 and seen[2][0][:2] == ["星际穿越", "Interstellar"]
 
 
 # ---- memory between searches ----
@@ -810,6 +871,23 @@ def test_a_stray_file_on_a_seasons_page_keeps_its_season(run):
                            ("Breaking.Bad.S03E13", "Breaking.Bad.E13"))]}))
     report = search(s, MediaContext(TV, "绝命毒师", season=4, episode=13))
     assert [(x.title, x.season) for x in report.subtitles] == [("Breaking.Bad.E13", 4)]
+
+
+def test_a_text_hit_has_the_season_of_its_name(run):
+    s = run(("a", {"capabilities": Capabilities(), "search_subtitles": lambda self, *args: [
+        SubtitleCandidate("a", str(n), name) for n, name in enumerate(
+            ("Show.S02.Complete", "Show.S01-S03", "Show"))]}))
+    report = search(s, MediaContext(TV, "Show", season=2, episode=1))
+    assert {x.title: x.season for x in report.subtitles} == {
+        "Show.S02.Complete": 2, "Show.S01-S03": None, "Show": None}
+
+
+def test_the_reason_of_a_failure_goes_to_the_log(run):
+    lines = []
+    s = run(("a", {"discover_works": raising(ProviderError(NETWORK_ERROR, "HTTP 503"))}),
+            log=lines.append)
+    search(s, MEDIA)
+    assert "a: network_error: HTTP 503" in lines
 
 
 # ---- the runner's other two uses ----

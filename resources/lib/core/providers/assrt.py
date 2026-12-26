@@ -4,16 +4,18 @@ import re
 import urllib.parse
 
 from ..http import MAX_FILE_BYTES, filename_from_headers, ok, retry_after
-from ..matcher import coverage, release_titles
+from ..matching import release_titles
 from ..models import (AUTH_FAILED, DOWNLOAD_UNAVAILABLE, FORMATS, NETWORK_ERROR, NO_RESULTS,
                       PARSE_ERROR, RATE_LIMITED, TV, DownloadedFile, ProviderError,
-                      SubtitleCandidate, languages_in)
+                      SubtitleCandidate)
+from ..names import languages, one, parse
 from .base import Capabilities, Provider
 
 API_URL = "https://api.assrt.net/v1"
 SITE_URL = "https://assrt.net/"  # how the public pages group their ids is not documented
 PAGE_SIZE = 15                   # the most one search returns
-MAX_QUERIES = 2                  # 20 requests a minute are shared by everyone behind one IP
+MAX_QUERIES = 2                  # of one step
+MAX_SEARCHES = 3                 # of a whole search: measured, the quota is 5 a minute
 QUOTA_WINDOW = 60                # seconds
 STATUSES = {1: AUTH_FAILED, 20001: AUTH_FAILED, 30900: RATE_LIMITED,
             101: NO_RESULTS, 20900: NO_RESULTS}  # 101: the keyword is too short
@@ -51,6 +53,10 @@ class Assrt(Provider):
     label = "ASSRT"
     capabilities = Capabilities(required_settings=("token",))
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._searches_left = MAX_SEARCHES
+
     def _call(self, path, **params):
         """The reply of an endpoint. Its own status decides, since errors
         come with HTTP 200, 4xx and 5xx alike."""
@@ -72,7 +78,8 @@ class Assrt(Provider):
 
     def search_subtitles(self, media, work, ids):
         found = {}
-        for query in _queries(media):
+        for query in _queries(media)[:self._searches_left]:
+            self._searches_left -= 1
             try:
                 reply = self._call("/sub/search", q=query, cnt=PAGE_SIZE, filelist=1)
                 rows = reply["sub"].get("subs") or []
@@ -94,15 +101,13 @@ class Assrt(Provider):
         native, video = row.get("native_name") or "", row.get("videoname") or ""
         names = [name for name in dict.fromkeys((native, video)) if name not in ("", "不知道")]
         files = [f["f"].rsplit("/", 1)[-1] for f in _subtitle_files(row)]
-        covers = [coverage(name) for name in files]
-        seasons = {s for c in covers for s in c.seasons}
-        episodes = {e for c in covers for e in c.episodes}
+        stated = [parse(name) for name in files]
+        seasons = {s for n in stated for s in n.seasons}
+        episodes = {e for n in stated for e in n.episodes}
         pack = len(seasons) > 1 or len(episodes) > 1
         lang = row.get("lang") or {}
         flags = [key[4:] for key, on in (lang.get("langlist") or {}).items() if on]  # "langchs"
-        langs = [*flags, *languages_in(lang.get("desc") or "")]
-        if "dou" in flags and not {"chs", "cht", "yue"} & set(langs):
-            langs = []  # bilingual with only the foreign half named: the Chinese half is unknown
+        langs = [*flags, *languages(lang.get("desc") or "")]
         formats = ([f.rsplit(".", 1)[-1].lower() for f in files]
                    or [SUBTYPES.get(word) for word in
                        re.findall("[a-z]+", (row.get("subtype") or "").lower())])
@@ -118,9 +123,9 @@ class Assrt(Provider):
             formats=[f for f in dict.fromkeys(formats) if f],
             origins=["machine"] if machine else [], machine_translated=machine or None,
             group="" if site == "个人" else site,
-            season=seasons.pop() if len(seasons) == 1 else None,
+            season=one(seasons),
             is_pack=pack or None,
-            episode=episodes.pop() if episodes and not pack else None)
+            episode=None if pack else one(episodes))
 
     # ---- download ----
 

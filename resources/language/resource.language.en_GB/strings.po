@@ -296,11 +296,23 @@ msgid "The video has changed, so this subtitle was not loaded."
 msgstr ""
 
 msgctxt "#30711"
-msgid "Length does not match"
+msgid "This subtitle may not fit"
 msgstr ""
 
 msgctxt "#30712"
-msgid "The last line of this subtitle is at %s, but the video runs %s. It may be for another version. Use it anyway?"
+msgid "This subtitle may not fit (%s). Use it anyway?"
+msgstr ""
+
+msgctxt "#30713"
+msgid "last line at %s, video runs %s"
+msgstr ""
+
+msgctxt "#30714"
+msgid "for another episode"
+msgstr ""
+
+msgctxt "#30715"
+msgid "Subtitles were found, but your filters hide all of them."
 msgstr ""
 
 msgctxt "#30720"

@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """The Kodi layer: metadata, settings, listing, saving packs (needs Kodistubs)."""
 import dataclasses
-import io
 import json
 import os
 import re
@@ -17,7 +16,8 @@ import xbmcvfs
 from core import archive
 from core.cache import Cache
 from core.http import NO_PROXY
-from core.models import (CHALLENGE_REQUIRED, INVALID_FILE, MOVIE, OK, TV, DownloadedFile,
+from core.models import (AUTH_FAILED, CANCELLED, CHALLENGE_REQUIRED, INVALID_FILE, MOVIE,
+                         NETWORK_ERROR, OK, PARSE_ERROR, RATE_LIMITED, TV, DownloadedFile,
                          DownloadResult, MediaContext, ProviderResult, SubtitleCandidate,
                          WorkCandidate)
 from core.service import SearchReport
@@ -226,12 +226,6 @@ def test_migration_runs_once(settings):
     assert settings["proxy_server"] == "kept"
 
 
-def test_versions_agree():
-    from core.providers.opensubtitles import VERSION
-    root = ET.parse(os.path.join(RESOURCES, "..", "addon.xml")).getroot()
-    assert root.get("version") == VERSION
-
-
 def test_v2_reuses_no_v1_setting():
     assert not set(config.V1_SETTINGS) & set(Settings())
 
@@ -263,22 +257,26 @@ def test_listing(monkeypatch):
     rows = []
     monkeypatch.setattr(plugin.xbmcplugin, "addDirectoryItem", lambda **k: rows.append(k["url"]))
     plugin.list_subtitles(1, [SubtitleCandidate("subhd", "abc", "a&b 片.srt", "abc",
-                                                "https://subhd.tv/a/abc", ["chs"])])
-    query = dict(plugin.urllib.parse.parse_qsl(rows[0].split("?", 1)[1]))
+                                                "https://subhd.tv/a/abc", ["chs"]),
+                               SubtitleCandidate("subhd", "abd", "b.srt", season=2)])
+    assert "&season=2" in rows[1]
+    query = dict(plugin.urllib.parse.parse_qsl(rows[0].split("?", 1)[1], keep_blank_values=True))
     assert query == {"action": "download", "provider": "subhd", "ref": "abc",
-                     "title": "a&b 片.srt", "page": "https://subhd.tv/a/abc"}
+                     "title": "a&b 片.srt", "page": "https://subhd.tv/a/abc", "season": ""}
 
 
 class Dialogs:
     """Answers dialogs from a script and records what was shown."""
     def __init__(self, monkeypatch, yes=False, pick=0):
-        self.notes, self.lists = [], []
+        self.notes, self.lists, self.questions = [], [], []
         monkeypatch.setattr(plugin, "notify", self.notes.append)
         monkeypatch.setattr(plugin, "choose", lambda title, rows: self.lists.append(rows) or pick)
-        monkeypatch.setattr(plugin.xbmcgui.Dialog, "yesno", lambda *a: yes)
+        monkeypatch.setattr(plugin.xbmcgui.Dialog, "yesno",
+                            lambda dialog, *a: self.questions.append(a) or yes)
         monkeypatch.setattr(plugin, "status_text", lambda status, reason="": f"{status}|{reason}")
         monkeypatch.setattr(plugin, "L", lambda n: {30703: "only %s", 30709: "kept %d",
-                                                    30707: "%s %s"}.get(n, str(n)))
+                                                    30707: "%s %s", 30712: "%s?",
+                                                    30713: "%s of %s"}.get(n, str(n)))
 
 
 def test_failed_providers_are_mentioned_and_missing_keys_are_not(monkeypatch):
@@ -315,16 +313,41 @@ def searches(monkeypatch, play, settings, tmp_path):
     return start
 
 
-def test_a_typed_title_is_remembered_for_the_playing_item(monkeypatch, searches, play):
+def test_a_typed_title_is_a_look_up_of_its_own(monkeypatch, searches, play):
     Dialogs(monkeypatch)
     asked = searches(["ok"], ["ok"])
-    play("/tv/a.mkv", Tag("x", "Wrong", 1, 1))
+    play("/tv/a.mkv", Tag("x", "Show", 1, 1))
     assert len(plugin.search("Breaking Bad S04E01")) == 1
-    play("/tv/b.mkv", Tag("x", "Wrong", 1, 2))
     plugin.search()
     assert [(m.title, m.season, m.episode, m.movie_hash) for m, _ in asked] == [
-        ("Breaking Bad", 4, 1, "h"), ("Breaking Bad", 4, 2, "h")]
-    assert len({item for _, item in asked}) == 1 and "wrong" in asked[0][1]
+        ("Breaking Bad", 4, 1, "h"), ("Show", 1, 1, "h")]
+    assert ["breaking bad" in item for _, item in asked] == [True, False]
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_typing_the_playing_title_forgets_its_works_every_time(monkeypatch, searches, play,
+                                                              corrected):
+    Dialogs(monkeypatch)
+    asked = searches(["ok"], ["ok"])
+    play("/m/x.mkv", Tag("Wrong" if corrected else "Film"))
+    item, cache = plugin.media_key(media.current()), config.cache()
+    if corrected:
+        plugin.make_service(None).correct(item, MediaContext(MOVIE, "Film"))
+    for _ in range(2):
+        cache.put_work(item, "subhd", WorkCandidate("subhd", "1", "Film"), True)
+        plugin.search("Film 2012")
+        assert cache.get_work(item, "subhd") is None
+    assert [(m.title, m.year, key) for m, key in asked] == [("Film", 2012, item)] * 2
+
+
+def test_what_was_typed_for_nothing_corrects_only_itself(monkeypatch, searches, play):
+    Dialogs(monkeypatch, yes=True)
+    asked = searches(["no_results"], ["ok"], ["ok"])
+    monkeypatch.setattr(media, "correct", lambda m: dataclasses.replace(m, title="Right"))
+    play("/tv/a.mkv", Tag("x", "Show", 1, 1))
+    plugin.search("Wrnog S02E05")
+    plugin.search()
+    assert [(m.title, m.season) for m, _ in asked] == [("Wrnog", 2), ("Right", 2), ("Show", 1)]
 
 
 def test_a_correction_in_the_dialog_is_searched_and_remembered(monkeypatch, searches, play):
@@ -335,6 +358,19 @@ def test_a_correction_in_the_dialog_is_searched_and_remembered(monkeypatch, sear
     assert len(plugin.search()) == 1
     plugin.search()
     assert [m.title for m, _ in asked] == ["Wrong", "Right", "Right"]
+
+
+def test_searching_again_from_the_dialog_chooses_the_work_anew(monkeypatch, searches, play):
+    """Also with the same details, for the remembered work may be what is wrong."""
+    Dialogs(monkeypatch, yes=True)
+    asked = searches(["no_results"], ["ok"])
+    play("/m/x.mkv", Tag("Film"))
+    monkeypatch.setattr(media, "correct", lambda m: m)
+    cache = config.cache()
+    monkeypatch.setattr(config, "cache", lambda: cache)
+    item = plugin.media_key(media.current())
+    cache.put_work(item, "subhd", WorkCandidate("subhd", "1", "Film"), True)
+    assert len(plugin.search()) == 1 and len(asked) == 2 and cache.get_work(item, "subhd") is None
 
 
 @pytest.mark.parametrize("statuses, asks", [
@@ -348,6 +384,21 @@ def test_the_title_is_only_doubted_when_a_site_answered(monkeypatch, searches, p
     searches(statuses)
     play("/m/x.mkv", Tag("Film"))
     assert plugin.search() == [] and bool(questions) == asks
+
+
+@pytest.mark.parametrize("title, hidden", [("Film.srt", True), ("Film.S03E07.srt", False)])
+def test_rows_that_the_filters_hide_are_mentioned(monkeypatch, searches, play, settings, title,
+                                                  hidden):
+    """One for another episode is hidden by no filter, so the title is asked about."""
+    searches()
+    settings["lang_eng"] = "false"
+    d = Dialogs(monkeypatch)
+    play("/tv/x.mkv", Tag("x", "Film", 1, 1))
+    found = [SubtitleCandidate("subhd", "1", title, langs=["eng"])]
+    monkeypatch.setattr(plugin.Service, "search", lambda *a: SearchReport(
+        [], [ProviderResult("subhd", subtitles=found)]))
+    assert plugin.search() == []
+    assert (d.notes == ["30715"], bool(d.questions)) == (hidden, not hidden)
 
 
 def test_a_file_without_a_title_is_asked_about_and_not_searched(monkeypatch, searches, play):
@@ -390,6 +441,7 @@ def folder(monkeypatch, tmp_path):
     return tmp_path
 
 
+SRT = b"1\n00:00:01,000 --> 00:00:02,000\nHi\n"
 PARAMS = {"provider": "subhd", "ref": "1", "title": "t", "page": "https://subhd.tv/a/1"}
 
 
@@ -411,43 +463,56 @@ def pack(folder, *names):
     return DownloadResult(files=list(names), paths=paths)
 
 
-def test_every_download_unpacks_under_a_new_path(monkeypatch, folder, play, settings):
-    """vfs.rar answers from memory for a path it has seen before."""
+def test_every_download_clears_what_the_last_one_left(monkeypatch, folder, play, settings):
     Dialogs(monkeypatch)
     play("/m/Film.mkv")
-    seen = []
 
     def call(target):
-        assert os.listdir(plugin.TEMP) == [os.path.basename(target)]    # the last one is gone
-        assert not os.listdir(target)
-        seen.append(target)
-        return pack(folder, "a.srt")
+        assert target == plugin.TEMP and not os.listdir(target)
+        return archive.unpack(DownloadedFile("a.srt", SRT), target)
 
     provide(monkeypatch, call)
-    assert plugin.download(PARAMS) and plugin.download(PARAMS)
-    assert len(set(seen)) == 2
+    first, second = plugin.download(PARAMS), plugin.download(PARAMS)
+    assert first != second and os.path.exists(second) and not os.path.exists(first)
 
 
-def test_every_file_from_the_phone_unpacks_under_a_new_path(monkeypatch, folder, play):
-    play("/m/Film.mkv")
-    os.makedirs(plugin.TEMP)
-    seen = []
-    monkeypatch.setattr(plugin, "status_text", lambda *a: "bad")
+def test_a_file_from_the_phone(monkeypatch, folder, play):
+    play("/tv/x.mkv", Tag("x", "Show", 1, 2))
+    Dialogs(monkeypatch)
     monkeypatch.setattr(plugin, "lan_address", lambda: "192.168.1.2")
-    monkeypatch.setattr(plugin.archive, "unpack", lambda file, target, backend: seen.append(target)
-                        or DownloadResult(INVALID_FILE if file == "bad" else OK))
-    monkeypatch.setattr(plugin.handoff_dialog, "receive", lambda session, check, *a:
-                        check("bad") == "bad" and not check("good") and OK)
-    assert plugin.from_phone("t", "https://subhd.tv/a/1").status == OK
-    assert len(set(seen)) == 2
+    shown = []
+
+    def receive(session, check, *args):
+        shown.extend(session.details)
+        assert check(DownloadedFile("a.srt", b"<html>")) == INVALID_FILE + "|"   # no English
+        return CANCELLED if check(DownloadedFile("a.srt", SRT)) else OK
+
+    monkeypatch.setattr(plugin.handoff_dialog, "receive", receive)
+    assert plugin.from_phone("t", "https://subhd.tv/a/1").files == ["a.srt"]
+    assert shown == ["S01E02", "t"]
+    play("/tv/Show - 28.mkv")
+    plugin.from_phone("t", "https://subhd.tv/a/1")
+    assert shown[2:] == ["E28", "t"]        # S00 would mean a special
+
+
+def test_the_reason_of_a_failed_download_goes_to_the_log(monkeypatch, folder, play, settings):
+    play("/m/Film.mkv")
+    d, lines = Dialogs(monkeypatch), []
+    monkeypatch.setattr(plugin, "log", lines.append)
+    provide(monkeypatch, lambda target: DownloadResult(CHALLENGE_REQUIRED, "Cloudflare"))
+    plugin.download(PARAMS)
+    assert d.questions == [("30210", f"SubHD {CHALLENGE_REQUIRED}|")]
+    assert lines == [f"download: {CHALLENGE_REQUIRED} Cloudflare"]
 
 
 @pytest.mark.parametrize("when", ["downloading", "choosing"])
 def test_a_subtitle_is_not_given_to_the_next_episode(monkeypatch, folder, play, settings, when):
     play("/tv/Show.S01E01.mkv")
     d = Dialogs(monkeypatch)
+    steps = []
 
     def step(name, answer):
+        steps.append(name)
         if name == when:
             play("/tv/Show.S01E02.mkv")
         return answer
@@ -455,6 +520,7 @@ def test_a_subtitle_is_not_given_to_the_next_episode(monkeypatch, folder, play, 
     provide(monkeypatch, lambda target: step("downloading", pack(folder, "a.srt", "b.srt")))
     monkeypatch.setattr(plugin, "choose", lambda *a: step("choosing", 0))
     assert plugin.download(PARAMS) == "" and d.notes == ["30710"]
+    assert steps[-1] == when        # no question about a pack that is of no use any more
 
 
 @pytest.fixture
@@ -548,23 +614,137 @@ def test_a_failed_listing_overwrites_nothing(monkeypatch, folder, play, settings
     assert (folder / "Show.S01E02.srt").read_text() == "mine"
 
 
-@pytest.mark.parametrize("accepted", [True, False])
-def test_a_subtitle_of_another_length_is_asked_about(monkeypatch, folder, play, settings, accepted):
+def cues(last):
+    """A subtitle of 60 cues, the last of which starts at `last` seconds."""
+    return "".join(f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d},0 --> 0:00:00,0\n"
+                   for s in range(last // 60, last + 1, last // 60))
+
+
+def season(folder, play, *episodes):
+    """A folder of videos of which the first one plays, for 1:40:00."""
     tv = folder / "tv"
     tv.mkdir()
-    for n in (1, 2):
+    for n in episodes:
         (tv / f"Show.S01E0{n}.mkv").write_text("")
-    play(str(tv / "Show.S01E01.mkv"), Tag("x", "Show", 1, 1))
-    result = pack(folder, "Show.S01E01.srt", "Show.S01E02.srt")
-    asked = []
+    play(str(tv / f"Show.S01E0{episodes[0]}.mkv"), Tag("x", "Show", 1, episodes[0]))
+    return tv
+
+
+@pytest.mark.parametrize("yes", [True, False])
+@pytest.mark.parametrize("name, last, why", [
+    ("Show.S01E01.srt", 3000, "0:50:00 of 1:40:00"),
+    ("Show.S01E02.srt", 5700, "30714"),
+    ("Show.S01E02.srt", 3000, "30714, 0:50:00 of 1:40:00")])
+def test_a_lone_file_that_does_not_fit_is_asked_about_once(monkeypatch, folder, play, settings,
+                                                           name, last, why, yes):
+    season(folder, play, 1, 2)
+    result = pack(folder, name)
+    (folder / "0.srt").write_text(cues(last))
+    d = Dialogs(monkeypatch, yes=yes)
+    assert plugin.pick_file(result) == (result.paths[0] if yes else "")
+    assert d.questions == [("30711", why + "?")] and not d.lists
+
+
+def test_a_lone_file_that_fits_is_loaded_without_a_question(monkeypatch, folder, play, settings):
+    season(folder, play, 1)
+    result = pack(folder, "whatever.srt")
+    (folder / "0.srt").write_text(cues(5700))
+    d = Dialogs(monkeypatch)
+    assert plugin.pick_file(result) == result.paths[0] and not d.questions + d.lists
+
+
+@pytest.mark.parametrize("pick, loaded", [(0, "1.srt"), (1, "0.srt"), (None, "")])
+def test_the_version_that_fits_comes_first(monkeypatch, folder, play, settings, pick, loaded):
+    play("/m/Film.mkv")
+    result = pack(folder, "Film.Theatrical.srt", "Film.Extended.srt")
+    (folder / "0.srt").write_text(cues(3000))
+    (folder / "1.srt").write_text(cues(5700))
+    d = Dialogs(monkeypatch, pick=pick)
+    assert os.path.basename(plugin.pick_file(result)) == loaded
+    assert d.lists == [["Extended.srt", "[0:50:00 of 1:40:00] Theatrical.srt"]]
+    assert not d.questions
+
+
+@pytest.mark.parametrize("pick, loaded", [(0, "2.srt"), (1, "0.srt"), (None, "")])
+def test_the_episode_of_another_length_shows_the_whole_pack(monkeypatch, folder, play, settings,
+                                                            pick, loaded):
+    tv = season(folder, play, 1, 2)
+    settings["short_names"] = "false"
+    names = ["Show.S01E01.srt", "Show.S01E02.srt", "Show.S01E01-E02.srt"]
+    result = pack(folder, *names)
+    (folder / "0.srt").write_text(cues(3000))
+    d = Dialogs(monkeypatch, pick=pick)
+    assert os.path.basename(plugin.pick_file(result)) == loaded
+    assert d.lists == [[names[2], "[0:50:00 of 1:40:00] " + names[0], "[30714] " + names[1]]]
+    # the others are only saved along with the file that belongs to the video
+    assert (tv / "Show.S01E02.srt").exists() == (pick == 1)
+
+
+@pytest.mark.parametrize("pick, loaded", [(0, "1.srt"), (1, "0.srt"), (2, "2.srt"), (None, "")])
+def test_the_user_chooses_among_language_variants(monkeypatch, folder, play, settings, pick,
+                                                  loaded):
+    tv = season(folder, play, 1, 2)
+    settings["lang_eng"] = "false"
+    result = pack(folder, "S01E01.简体.srt", "S01E01.双语.简英.srt", "S01E01.繁体.srt",
+                  "S01E02.简体.srt", "S01E02.双语.简英.srt", "S01E02.繁体.srt")
+    d = Dialogs(monkeypatch, pick=pick)
+    assert os.path.basename(plugin.pick_file(result)) == loaded
+    assert d.lists == [["双语.简英.srt", "简体.srt", "繁体.srt"]]
+    saved = [p.read_text() for p in tv.glob("*.srt")]
+    assert saved == ([result.files[int(loaded[0]) + 3]] if loaded else [])
+
+
+def test_the_enabled_languages_decide_the_order(monkeypatch, folder, play, settings):
+    play("/m/Film.mkv")
+    settings["lang_chs"] = "false"
+    d = Dialogs(monkeypatch)
+    plugin.pick_file(pack(folder, "Film.chs.srt", "Film.cht.srt"))
+    assert d.lists == [["cht.srt", "chs.srt"]]
+
+
+def test_the_playing_season_and_only_videos_count(folder, play, settings):
+    video = folder / "Show - 02.mkv"
+    (folder / "Show - 03.nfo").write_text("")
+    play(str(video), Tag("x", "Show", 2, 2))
+    files = ["Show.S01E02.srt", "Show.S02E02.srt", "Show.S02E03.srt"]
+    assert plugin.match(files, str(video)) == ([files[1]], {})
+
+
+@pytest.mark.parametrize("season, saved", [("2", True), ("", False)])
+def test_the_season_of_the_listing_reaches_the_pack(monkeypatch, folder, play, settings, season,
+                                                    saved):
+    for n in (1, 2):
+        (folder / f"Show.S02E0{n}.mkv").write_text("")
+    play(str(folder / "Show.S02E01.mkv"), Tag("x", "Show", 2, 1))
+    d = Dialogs(monkeypatch, pick=None)
+    provide(monkeypatch, lambda target: pack(folder, "[G] Show - 01.srt", "[G] Show - 02.srt"))
+    assert bool(plugin.download({**PARAMS, "season": season})) == saved != bool(d.lists)
+    assert (folder / "Show.S02E02.srt").exists() == saved
+
+
+def test_kodi_knows_the_episode_of_a_file_without_a_number(monkeypatch, folder, play, settings):
+    play(str(folder / "Pilot.mkv"), Tag("Pilot", "Show", 1, 1))
+    d = Dialogs(monkeypatch, pick=None)
+    provide(monkeypatch, lambda target: pack(folder, "Show.S01E01.srt", "Show.S01E02.srt"))
+    assert plugin.download(PARAMS) and not d.lists
+
+
+def test_a_subtitle_with_absurd_times_loads(monkeypatch, folder, play, settings):
+    play("/m/Film.mkv")
+    result = pack(folder, "Film.srt")
+    (folder / "0.srt").write_text("999999999999:00:00,000 --> 999999999999:00:01,000\nx\n" * 60)
+    d = Dialogs(monkeypatch)
+    assert plugin.pick_file(result) == result.paths[0] and not d.questions
+
+
+def test_a_pack_goes_to_kodis_folder_when_the_videos_is_read_only(monkeypatch, folder, settings):
     Dialogs(monkeypatch)
-    monkeypatch.setattr(archive, "misfit", lambda path, duration: 2454)
-    monkeypatch.setattr(plugin.xbmcgui.Dialog, "yesno",
-                        lambda self, *a: asked.append(a) or accepted, raising=False)
-    monkeypatch.setattr(plugin, "L", lambda n: "%s of %s" if n == 30712 else str(n))
-    assert plugin.pick_file(result) == (result.paths[0] if accepted else "")
-    assert asked == [("30711", "0:40:54 of 1:40:00")]
-    assert (tv / "Show.S01E02.srt").exists() is accepted    # the pack's others wait for the answer
+    (folder / "subs").mkdir()
+    (folder / "1.sub").write_text("pictures")
+    (folder / "1.idx").write_text("index")
+    plugin.save_others({"Show.S01E02": str(folder / "1.sub")}, str(folder / "missing"))
+    assert (folder / "subs" / "Show.S01E02.sub").read_text() == "pictures"
+    assert (folder / "subs" / "Show.S01E02.idx").read_text() == "index"
 
 
 def test_distribution_can_be_switched_off(monkeypatch, folder, play, settings):
@@ -590,69 +770,137 @@ def test_an_uncertain_pack_asks_and_cancel_loads_nothing(monkeypatch, folder, pl
 
 
 def test_download_failures(monkeypatch, folder, settings):
-    outcome, params = [], PARAMS
+    outcome = []
     provide(monkeypatch, lambda target: outcome[0])
-    d = Dialogs(monkeypatch)
-    outcome[:] = [DownloadResult(INVALID_FILE, "no", entries=["a.doc"])]
-    assert plugin.download(params) == "" and d.notes == ["only a.doc"]
-    outcome[:] = [DownloadResult(CHALLENGE_REQUIRED, "check")]
-    assert plugin.download(params) == "" and len(d.notes) == 1      # the user said no
     offered = []
-    Dialogs(monkeypatch, yes=True)
     monkeypatch.setattr(plugin, "from_phone", lambda *a: offered.append(a))
-    assert plugin.download(params) == "" and offered == [("t", "https://subhd.tv/a/1")]
+    d = Dialogs(monkeypatch, yes=True)
+    for outcome[:] in ([DownloadResult(INVALID_FILE, "no", entries=["a.doc"])],
+                       [DownloadResult(NETWORK_ERROR)]):
+        assert plugin.download(PARAMS) == ""
+    assert d.notes == ["only a.doc", "SubHD: network_error|"] and not offered
+    # the last one: an archive that cannot be opened
+    for status in (CHALLENGE_REQUIRED, RATE_LIMITED, AUTH_FAILED, PARSE_ERROR, INVALID_FILE):
+        outcome[:] = [DownloadResult(status, "why")]
+        assert plugin.download(PARAMS) == ""
+        assert offered.pop() == ("t", "https://subhd.tv/a/1")
+    d = Dialogs(monkeypatch)
+    assert plugin.download(PARAMS) == "" and not offered      # the user said no
     settings["phone_download"] = "false"
     d = Dialogs(monkeypatch, yes=True)
-    assert plugin.download(params) == "" and len(offered) == 1 and d.notes
+    assert plugin.download(PARAMS) == "" and not offered and d.notes
 
+
+# ---- rar and 7z ----
 
 @pytest.fixture
 def packed(monkeypatch):
-    """{vfs address: bytes} of a stand-in for vfs.rar and vfs.libarchive."""
-    contents = {}
+    """Stands in for vfs.rar and vfs.libarchive: fill in {vfs address:
+    (folders, files)} and {vfs address: bytes}. Lists what was opened."""
+    tree, contents, opened = {}, {}, []
 
-    class File(io.BytesIO):
+    class File:
         def __init__(self, url):
-            super().__init__(contents[url])
-        readBytes = io.BytesIO.read
+            opened.append(url)
+            self.url, self.left = url, contents[url]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def size(self):
+            return len(contents[self.url])
+
+        def readBytes(self, size):
+            assert size <= self.size()      # Kodi sets aside as much memory
+            data, self.left = self.left[:size], self.left[size:]
+            return bytearray(data)
 
     monkeypatch.setattr(xbmcvfs, "File", File)
-    return contents
-
-
-def test_extract_archive_copies_subtitles_out(monkeypatch, tmp_path, packed):
-    path = str(tmp_path / "p.rar")
-    root = "rar://" + plugin.urllib.parse.quote_plus(path)
-    tree = {root: (["Subs"], ["readme.txt", "\udcd6.srt"]), root + "/Subs": ([], ["ep01.srt"])}
-    packed[root + "/Subs/ep01.srt"] = b"text"
     monkeypatch.setattr(xbmcvfs, "listdir", tree.__getitem__)
-    entries = dict(plugin.extract_archive(path))
-    assert list(entries) == ["readme.txt", "\udcd6.srt", "Subs/ep01.srt"]
-    with open(entries["Subs/ep01.srt"], "rb") as f:
-        assert f.read() == b"text"
-    assert entries["readme.txt"] == root + "/readme.txt"
-    monkeypatch.setattr(xbmcvfs, "listdir", lambda url: 1 / 0)
-    assert plugin.extract_archive(str(tmp_path / "p.7z")) == []
+    return tree, contents, opened
 
 
-@pytest.mark.parametrize("limit", ["MAX_FILE_BYTES", "MAX_TOTAL_BYTES"])
-def test_oversized_packed_file_is_refused_before_it_fills_the_disk(
-        monkeypatch, tmp_path, packed, limit):
-    monkeypatch.setattr(archive, limit, 100)
-    monkeypatch.setattr(archive, "MIN_ALLOWANCE", 100)
-    monkeypatch.setattr(xbmcvfs, "listdir", lambda url: packed.update(
-        {url + "/a.srt": b"1\n00:00:01,000 --> 00:00:02,000\n" + bytes(10 ** 6)})
-        or ([], ["a.srt"]))
-    copied = []
+@pytest.mark.parametrize("name, protocol", [("p.rar", "rar"), ("p.7z", "archive")])
+def test_packed_files(packed, name, protocol):
+    tree, contents, opened = packed
+    root = f"{protocol}://" + plugin.urllib.parse.quote_plus("/t/" + name)
+    # what nobody could decode is never handed back to Kodi: tree would raise
+    tree[root] = (["Subs", "\udcd6"], ["font.ttf", "\udcd6.srt"])
+    tree[root + "/Subs"] = ([], ["ep01.SRT", "more.zip"])
+    contents[root + "/Subs/ep01.SRT"], contents[root + "/Subs/more.zip"] = b"text", b"PK"
+    files = plugin.packed_files("/t/" + name)
+    assert [(n, bytes(stream.read(1 << 26)[:3])) for n, stream in files] == [
+        ("font.ttf", b""), ("Subs/ep01.SRT", b"tex"), ("Subs/more.zip", b"PK")]
+    assert opened == list(contents)
 
-    def backend(path):
-        found = plugin.extract_archive(path)
-        copied.extend(os.path.getsize(p) for _, p in found)
-        return found
 
-    result = archive.unpack(DownloadedFile("p.rar", b"Rar!\x1a\x07\x01\0"), str(tmp_path), backend)
-    assert (result.status, result.files, copied) == (INVALID_FILE, [], [101])
-    assert "too much" in result.reason
+def test_a_rar_is_unpacked_through_kodi(monkeypatch, packed, tmp_path):
+    _, contents, _ = packed
+    monkeypatch.setattr(xbmcvfs, "listdir", lambda url: contents.update(
+        {url + "/a.srt": SRT}) or ([], ["a.srt"]))
+    result = archive.unpack(DownloadedFile("p.rar", b"Rar!\x1a\x07\x01\0"), str(tmp_path),
+                            plugin.packed_files)
+    assert result.files == ["a.srt"]
+    with open(result.paths[0], "rb") as f:
+        assert f.read() == SRT
+
+
+# ---- entry ----
+
+@pytest.fixture
+def entry(monkeypatch, settings):
+    """run() with a query; returns the rows, and the listings that were ended."""
+    rows, ended = [], []
+    monkeypatch.setattr(plugin.xbmcplugin, "addDirectoryItem", lambda **k: rows.append(k["url"]))
+    monkeypatch.setattr(plugin.xbmcplugin, "endOfDirectory", ended.append)
+
+    def start(query):
+        monkeypatch.setattr(plugin.sys, "argv", ["x", "7", query])
+        plugin.run()
+
+    start.rows, start.ended = rows, ended
+    return start
+
+
+def test_run_searches(monkeypatch, settings, entry):
+    asked = []
+    monkeypatch.setattr(plugin, "search", lambda text: asked.append(text) or [])
+    settings["proxy_server"] = "http://u:p@h"
+    entry("?action=search")
+    entry("?action=manualsearch&searchstring=%E7%89%87")
+    assert asked == [None, "片"] and entry.ended == [7, 7]
+    assert settings["proxy_server"] == ""       # v1's settings are gone
+
+
+def test_run_downloads(monkeypatch, entry):
+    monkeypatch.setattr(plugin, "download", lambda params: params["ref"])
+    entry("?action=download&ref=/t/1.srt")
+    entry("?action=download&ref=")
+    assert entry.rows == ["/t/1.srt"] and entry.ended == [7, 7]
+
+
+def test_an_error_still_ends_the_listing(monkeypatch, entry):
+    monkeypatch.setattr(plugin, "search", lambda text: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        entry("?action=search")
+    assert entry.ended == [7]
+
+
+# ---- what the modules share ----
+
+def test_cancel_in_a_picker_is_none(monkeypatch):
+    for index, chosen in ((-1, None), (0, 0), (1, 1)):
+        monkeypatch.setattr(common.xbmcgui.Dialog, "select", lambda *a: index)
+        assert common.choose("t", ["a", "b"]) == chosen
+
+
+def test_a_status_comes_with_the_sites_reason(monkeypatch):
+    monkeypatch.setattr(common, "L", str)
+    assert common.status_text("timeout") == "30807"
+    assert common.status_text("timeout", "why") == "30807 (why)"
 
 
 def test_show_details(monkeypatch):
