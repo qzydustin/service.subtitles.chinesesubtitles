@@ -11,21 +11,33 @@ Zimuku、SubHD 和 OpenSubtitles.com 安装后即可使用。ASSRT 需要填写 
 
 ## 安装
 
-推荐先安装插件库，以后插件会自动更新：
+推荐用方法一或方法二安装插件库，以后插件会自动更新。
 
-1. 打开 Kodi 的「设置 → 文件管理 → 添加源」（File manager → Add source），依次选择「浏览」和「添加网络位置」（Add network location），填写：
+### 方法一：输入网址
 
-        协议（Protocol）：WEB 服务器目录（HTTPS）
-        服务器地址（Server address）：qzydustin.github.io
-        远程路径（Remote path）：service.subtitles.chinesesubtitles
-        端口（Port）：443
+1. 打开 Kodi 的「设置 → 文件管理 → 添加源」（File manager → Add source），输入以下网址，起一个名称后保存：
+
+        https://qzydustin.github.io/service.subtitles.chinesesubtitles/
 
 2. 打开「插件 → 从 zip 文件安装」（Install from zip file），进入刚添加的源，安装 `repository.chinesesubtitles-*.zip`。如果 Kodi 提示禁止从未知来源安装，按提示开启后再试。
 3. 打开「从库安装」（Install from repository），进入 ChineseSub Repository，安装 ChineseSub。
 
-也可以从[下载页面](https://qzydustin.github.io/service.subtitles.chinesesubtitles/)直接下载。
+### 方法二：添加网络位置
 
-从 1.x 升级后，原有设置会被清空，请重新设置。已保存的字幕不受影响。
+第 1 步改为在「添加源」中依次选择「浏览」和「添加网络位置」（Add network location），填写以下内容，其余步骤与方法一相同：
+
+    协议（Protocol）：WEB 服务器目录（HTTPS）
+    服务器地址（Server address）：qzydustin.github.io
+    远程路径（Remote path）：service.subtitles.chinesesubtitles
+    端口（Port）：443
+
+### 方法三：下载安装包
+
+从[下载页面](https://qzydustin.github.io/service.subtitles.chinesesubtitles/)下载 zip 文件，复制到 Kodi 设备上，再用「从 zip 文件安装」选择它。安装 `repository.chinesesubtitles-*.zip` 后仍需完成方法一的第 3 步；安装 `service.subtitles.chinesesubtitles-*.zip` 则直接装好插件，但不会自动更新。
+
+### 从 1.x 升级
+
+升级后，原有设置会被清空，请重新设置。已保存的字幕不受影响。
 
 ## 使用
 
@@ -86,12 +98,11 @@ GPL-3.0-only
 
 ## 致谢
 
-- 字幕服务由 [assrt.net](https://assrt.net/) 提供。
+- 字幕由 [Zimuku](https://zimuku.org/)、[ASSRT 射手网(伪)](https://assrt.net/)、[SubHD](https://subhd.tv/) 和 [OpenSubtitles.com](https://www.opensubtitles.com/) 提供，感谢这些网站，以及所有无偿制作和分享字幕的作者。
 - [QR Code generator library](https://github.com/nayuki/QR-Code-generator)（Project Nayuki，MIT 许可）提供了二维码生成代码。
 - [svg-captcha-recognize](https://github.com/haua/svg-captcha-recognize) 为 SubHD 旧版验证码的处理提供了思路，相关代码现已移除。
 - [guessit](https://github.com/guessit-io/guessit)、[anitomy](https://github.com/erengy/anitomy) 和 [Sonarr](https://github.com/Sonarr/Sonarr) 为文件名解析提供了思路和测试样例，样例仅用于测试，详见 `tests/corpus/NOTICE.md`。
 - [zimuku_for_kodi](https://github.com/pizzamx/zimuku_for_kodi) 为接入 Zimuku 提供了参考。
-- 感谢 Zimuku、ASSRT、SubHD 和 OpenSubtitles.com 提供字幕资源，也感谢所有无偿制作和分享字幕的作者。
 
 ## 声明
 

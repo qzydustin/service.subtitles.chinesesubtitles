@@ -41,10 +41,10 @@ def copy_addon_zip():
     target_dir = ZIPS_DIR / ADDON_ID
     target_dir.mkdir(parents=True)
     shutil.copy2(source, target_dir / zip_name)
-    # the repo listing shows these next to the zip before the add-on is
-    # installed (Kodi wiki: each add-on dir should contain the <assets>)
+    # Kodi shows these before the add-on is installed, at the paths of its <assets>
+    (target_dir / "resources").mkdir()
     for asset in ("resources/icon.png", "resources/fanart.jpeg"):
-        shutil.copy2(asset, target_dir / Path(asset).name)
+        shutil.copy2(asset, target_dir / asset)
 
 
 def build_repository_zip():
@@ -86,8 +86,8 @@ def write_addons_xml():
 def write_index_html():
     """The download page: the README's introduction, the zips, and its chapters
     for users, which open on a tap."""
-    # this page is the download page: without the README's pointer to it
-    readme = re.sub(r"\n也可以从\[下载页面\].*\n", "\n", Path("README.md").read_text(encoding="utf-8"))
+    # this page is the download page the README points to
+    readme = re.sub(r"\[下载页面\]\([^)]*\)", "本页", Path("README.md").read_text(encoding="utf-8"))
     _, intro, *chapters = re.split(r"^#{1,2} ", readme, flags=re.MULTILINE)
     chapters = dict(chapter.split("\n", 1) for chapter in chapters)
     name, intro = intro.split("\n", 1)
