@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Phone-assisted download: a person fetches the file from the official page
-on a phone and hands it to Kodi over the local network.
+"""Subtitles from a phone: a person hands Kodi a file over the local network,
+one fetched from a site's own page or one they have.
 
 A HandoffSession is a small HTTP server for one file. It listens on one LAN
 address, answers only under a random path, and ends with the first accepted
@@ -81,13 +81,14 @@ class HandoffSession:
                 session.answer("" if usable(file) else "why not")
     """
 
-    def __init__(self, host, title, details, page_url, ttl=600, max_bytes=MAX_FILE_BYTES,
+    def __init__(self, host, title, details, page_url="", ttl=600, max_bytes=MAX_FILE_BYTES,
                  allow_loopback=False):
         """title is the work; details are lines such as season/episode and the
-        subtitle's name. allow_loopback is for tests."""
+        subtitle's name. page_url is where to fetch the file, "" for a file
+        the person has. allow_loopback is for tests."""
         if not is_lan(host) and not (allow_loopback and host == "127.0.0.1"):
             raise ValueError("not a LAN address")
-        if urllib.parse.urlsplit(page_url).scheme not in ("http", "https"):
+        if page_url and urllib.parse.urlsplit(page_url).scheme not in ("http", "https"):
             raise ValueError("not a web page")
         self.host, self.title, self.details, self.page_url = host, title, details, page_url
         self.ttl, self.max_bytes = ttl, max_bytes
@@ -308,6 +309,7 @@ def _page(session, nonce, texts):
         nonce=nonce, max_bytes=session.max_bytes, title=html.escape(session.title),
         details="".join(f"<p>{html.escape(line)}</p>" for line in session.details),
         page_url=html.escape(session.page_url),
+        kind="fetch" if session.page_url else "own", checked="" if session.page_url else "checked",
         texts=json.dumps({key: texts[key] for key in scripted}))
 
 
@@ -316,6 +318,7 @@ _TEXTS = {
         "lang": "zh-CN", "heading": "发送字幕到 Kodi",
         "get": "下载字幕", "get_hint": "在字幕页面完成验证并下载，无需解压。", "open": "打开字幕页面",
         "pick": "选择文件", "pick_hint": "返回本页，选择刚下载的文件。", "choose": "点击选择文件",
+        "own_hint": "字幕文件或压缩包均可，无需解压。",
         "confirm": "文件来自上面的字幕页面", "send": "发送到 Kodi",
         "done": "发送成功", "done_hint": "Kodi 已收到字幕，可以关闭本页。",
         "network": "手机和 Kodi 需在同一局域网内。如遇问题，请改用手机自带的浏览器。",
@@ -329,6 +332,7 @@ _TEXTS = {
         "open": "Open the subtitle page",
         "pick": "Choose the file", "pick_hint": "Come back here with the file you downloaded.",
         "choose": "Tap to choose a file",
+        "own_hint": "A subtitle file or an archive. No need to unpack.",
         "confirm": "The file comes from the page above", "send": "Send to Kodi",
         "done": "Delivered", "done_hint": "Kodi has the subtitle. You can close this page.",
         "network": "Keep the phone on the same network as Kodi, and use its normal browser.",
@@ -354,7 +358,7 @@ _PAGE = Template("""<!DOCTYPE html>
           --main: #6cb0ff; --tint: #14304f; --good: #5fd17a; --bad: #ff8a80; }
 }
 * { box-sizing: border-box; margin: 0; }
-[hidden] { display: none !important; }
+[hidden], .own .fetching, .fetch .owned { display: none !important; }
 body { font: 16px/1.5 system-ui, sans-serif; color: var(--text); background: var(--page);
        max-width: 30rem; margin: 0 auto; padding: 24px 16px 32px; overflow-wrap: anywhere; }
 header { padding: 0 4px 20px; }
@@ -388,12 +392,13 @@ footer { padding: 8px 4px 0; }
 </head>
 <body>
 <header><p>$heading</p><h1>$title</h1>$details</header>
-<main id="steps">
-<section><h2>1. $get</h2><p class="hint">$get_hint</p>
+<main id="steps" class="$kind">
+<section class="fetching"><h2>1. $get</h2><p class="hint">$get_hint</p>
 <a class="site" href="$page_url" target="_blank" rel="noopener noreferrer">$open</a></section>
-<section><h2>2. $pick</h2><p class="hint">$pick_hint</p>
+<section><h2><span class="fetching">2. </span>$pick</h2>
+<p class="hint fetching">$pick_hint</p><p class="hint owned">$own_hint</p>
 <label class="file" id="box"><span id="name">$choose</span><input type="file" id="file"></label>
-<label class="confirm"><input type="checkbox" id="confirm">$confirm</label>
+<label class="confirm fetching"><input type="checkbox" id="confirm" $checked>$confirm</label>
 <button id="send" disabled>$send</button>
 <progress id="progress" max="1" value="0" hidden></progress>
 <p id="result" role="status"></p></section>

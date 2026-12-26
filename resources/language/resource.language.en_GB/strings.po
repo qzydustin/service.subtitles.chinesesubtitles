@@ -107,10 +107,6 @@ msgctxt "#30201"
 msgid "Also save subtitles for the other episodes"
 msgstr ""
 
-msgctxt "#30210"
-msgid "Download with your phone"
-msgstr ""
-
 msgctxt "#30310"
 msgid "Proxy"
 msgstr ""
@@ -281,6 +277,10 @@ msgstr ""
 
 msgctxt "#30747"
 msgid "Press Back to cancel"
+msgstr ""
+
+msgctxt "#30748"
+msgid "Upload a subtitle from your phone"
 msgstr ""
 
 msgctxt "#30800"

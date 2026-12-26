@@ -54,3 +54,8 @@ def jsonrpc(method, params):
     except Exception as e:
         log(f"JSON-RPC {method} failed: {e}", xbmc.LOGWARNING)
         return {}
+
+
+def kodi_setting(key):
+    """One of Kodi's own settings, None when it cannot be read."""
+    return jsonrpc("Settings.GetSettingValue", {"setting": key}).get("value")

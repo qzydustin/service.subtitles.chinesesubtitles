@@ -107,10 +107,6 @@ msgctxt "#30201"
 msgid "Also save subtitles for the other episodes"
 msgstr "同时保存其他集的字幕"
 
-msgctxt "#30210"
-msgid "Download with your phone"
-msgstr "用手机下载"
-
 msgctxt "#30310"
 msgid "Proxy"
 msgstr "代理"
@@ -282,6 +278,10 @@ msgstr "剩余时间：{time}"
 msgctxt "#30747"
 msgid "Press Back to cancel"
 msgstr "按返回键取消"
+
+msgctxt "#30748"
+msgid "Upload a subtitle from your phone"
+msgstr "从手机上传字幕"
 
 msgctxt "#30800"
 msgid "Working"

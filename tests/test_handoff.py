@@ -118,6 +118,12 @@ def test_page():
     assert session.token not in body
 
 
+def test_page_for_a_file_of_ones_own():
+    session = handoff.HandoffSession("127.0.0.1", "片", [], allow_loopback=True)
+    page = handoff._page(session, "n", handoff._TEXTS["zh"])
+    assert 'class="own"' in page and 'id="confirm" checked' in page
+
+
 def test_page_speaks_the_phones_language():
     with running() as session:
         pages = [exchange(session, request(session, Accept_Language=wanted))[2]

@@ -31,7 +31,7 @@ from core.providers.registry import PROVIDERS
 from core.service import Service
 
 from . import config, handoff_dialog, media
-from .common import ADDON_ID, TEMP, L, choose, jsonrpc, log, notify, status_text
+from .common import ADDON_ID, TEMP, L, choose, kodi_setting, log, notify, status_text
 
 
 PATIENCE = 4        # seconds of waiting before the user is told for whom
@@ -132,6 +132,13 @@ def list_subtitles(handle, subtitles):
             "title": sub.title, "page": sub.page_url,
             "season": "" if sub.season is None else sub.season})
         xbmcplugin.addDirectoryItem(handle=handle, url=url, listitem=item, isFolder=False)
+    # Last, and not alone when Kodi downloads the first row by itself
+    if media.playing_path() and (subtitles or not kodi_setting("subtitles.downloadfirst")):
+        # Kodi takes the label for the language and puts it into the saved file's name
+        item = xbmcgui.ListItem(label="Chinese", label2=L(30748))
+        item.setArt({"thumb": "zh"})
+        xbmcplugin.addDirectoryItem(handle=handle, url=f"plugin://{ADDON_ID}/?action=upload",
+                                    listitem=item, isFolder=False)
 
 
 # ---- download ----
@@ -164,28 +171,9 @@ def download(params):
     """Path of the subtitle to load, "" when there is none."""
     shutil.rmtree(TEMP, ignore_errors=True)     # what earlier downloads left
     os.makedirs(TEMP, exist_ok=True)
-    video, cancelled = media.playing_path(), canceller()
-    label = PROVIDERS[params["provider"]].label
-    result = make_service(cancelled).download(params["provider"], params["ref"], TEMP,
-                                              packed_files)
-    if cancelled():
-        return ""
-    page_url = result.page_url or params.get("page", "")
-    # Not when an archive could be read and holds no subtitle (entries): it is the
-    # same from a phone. One that is damaged here may arrive whole there.
-    if page_url and not result.entries and result.status in (
-            CHALLENGE_REQUIRED, RATE_LIMITED, AUTH_FAILED, DOWNLOAD_UNAVAILABLE, PARSE_ERROR,
-            INVALID_FILE):
-        if not xbmcgui.Dialog().yesno(L(30210), L(30707) % (label, explain(result))):
-            return ""
-        result = from_phone(params.get("title", ""), page_url)
-        if not result:
-            return ""
-    if result.status != OK:
-        if result.entries:
-            notify(L(30703) % ", ".join(result.entries[:5]))
-        else:
-            notify(f"{label}: {explain(result)}")
+    video = media.playing_path()
+    result = from_phone() if params.get("action") == "upload" else fetch(params)
+    if not result:
         return ""
     # Kodi saves the subtitle for what plays now, which may be the next episode
     # after a slow download or a long look at a dialog
@@ -197,26 +185,55 @@ def download(params):
     return path
 
 
+def fetch(params):
+    """DownloadResult of a site's subtitle, over a phone where the site wants a
+    person; None without a usable file, which the user has been told."""
+    cancelled = canceller()
+    label = PROVIDERS[params["provider"]].label
+    result = make_service(cancelled).download(params["provider"], params["ref"], TEMP,
+                                              packed_files)
+    if cancelled():
+        return None
+    if result.status == OK:
+        return result
+    page_url = result.page_url or params.get("page", "")
+    # Not when an archive could be read and holds no subtitle (entries): it is the
+    # same from a phone. One that is damaged here may arrive whole there.
+    if page_url and not result.entries and result.status in (
+            CHALLENGE_REQUIRED, RATE_LIMITED, AUTH_FAILED, DOWNLOAD_UNAVAILABLE, PARSE_ERROR,
+            INVALID_FILE):
+        if xbmcgui.Dialog().yesno(L(30740), L(30707) % (label, explain(result))):
+            return from_phone(params.get("title", ""), page_url)
+    elif result.entries:
+        notify(L(30703) % ", ".join(result.entries[:5]))
+    else:
+        notify(f"{label}: {explain(result)}")
+    return None
+
+
 def explain(result):
     """What to show of a failed DownloadResult; the reason goes to the log."""
     log(f"download: {result.status} {result.reason}")
     return status_text(result.status)
 
 
-def from_phone(title, page_url):
-    """DownloadResult of a file the user fetches on a phone, None without one."""
+def from_phone(title="", page_url=""):
+    """DownloadResult of a file the user sends from a phone, None without one: the
+    subtitle `title` of a site's page, or without these any the user has."""
     address = lan_address()
     if not address:
         notify(L(30708))
         return None
     playing = media.current()
-    details = [title]
+    details = [title] if title else []
     if playing and playing.episode is not None:
         season = "" if playing.season is None else f"S{playing.season:02d}"
         details.insert(0, f"{season}E{playing.episode:02d}")
     session = HandoffSession(address, playing.title if playing else title, details, page_url)
     strings = {key: L(30740 + n) for n, key in enumerate(
         ("heading", "scan", "network", "waiting", "receiving", "checking", "remaining", "cancel"))}
+    if not page_url:
+        strings["heading"] = L(30748)
     received = []
 
     def check(file):
@@ -232,7 +249,7 @@ def from_phone(title, page_url):
         log(f"phone download: {type(e).__name__}", xbmc.LOGWARNING)
         status = NETWORK_ERROR
     if status not in (OK, CANCELLED):
-        notify(f"{L(30210)}: {status_text(status)}")
+        notify(f"{strings['heading']}: {status_text(status)}")
     return received[0] if received else None
 
 
@@ -294,9 +311,8 @@ def fanout_folder(video_folder):
     storage mode: the custom subtitle folder when chosen (usually because the
     video folder is read-only), else next to the video. Both places are
     scanned for external subtitles at playback."""
-    mode = jsonrpc("Settings.GetSettingValue",
-                   {"setting": "subtitles.storagemode"}).get("value")
-    return xbmcvfs.translatePath("special://subtitles") if mode == 1 else video_folder
+    custom = kodi_setting("subtitles.storagemode") == 1
+    return xbmcvfs.translatePath("special://subtitles") if custom else video_folder
 
 
 def match(files, path, filed=None):
@@ -361,7 +377,7 @@ def run():
     try:
         if action in ("search", "manualsearch"):
             list_subtitles(handle, search(params.get("searchstring")))
-        elif action == "download":
+        elif action in ("download", "upload"):
             path = download(params)
             if path:
                 xbmcplugin.addDirectoryItem(handle=handle, url=path, isFolder=False,

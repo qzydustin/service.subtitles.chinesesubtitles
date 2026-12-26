@@ -432,7 +432,7 @@ def folder(monkeypatch, tmp_path):
         except OSError:
             return False
     monkeypatch.setattr(xbmcvfs, "copy", copy)
-    monkeypatch.setattr(plugin, "jsonrpc", lambda *a: {"value": 0})
+    monkeypatch.setattr(plugin, "kodi_setting", lambda key: 0)
     monkeypatch.setattr(xbmc.Monitor, "abortRequested", lambda self: False)
     return tmp_path
 
@@ -497,7 +497,7 @@ def test_the_reason_of_a_failed_download_goes_to_the_log(monkeypatch, folder, pl
     monkeypatch.setattr(plugin, "log", lines.append)
     provide(monkeypatch, lambda target: DownloadResult(CHALLENGE_REQUIRED, "Cloudflare"))
     plugin.download(PARAMS)
-    assert d.questions == [("30210", f"SubHD {CHALLENGE_REQUIRED}|")]
+    assert d.questions == [("30740", f"SubHD {CHALLENGE_REQUIRED}|")]
     assert lines == [f"download: {CHALLENGE_REQUIRED} Cloudflare"]
 
 
@@ -567,7 +567,7 @@ def pack_from_webdav(monkeypatch, play, storage_mode):
     monkeypatch.setattr(xbmcvfs, "listdir", lambda p: ([], names if "nas" in p else []))
     monkeypatch.setattr(xbmcvfs, "copy", lambda a, b: copies.update({b: a}) or True)
     monkeypatch.setattr(xbmcvfs, "translatePath", lambda p: "/subs/")
-    monkeypatch.setattr(plugin, "jsonrpc", lambda *a: {"value": storage_mode})
+    monkeypatch.setattr(plugin, "kodi_setting", lambda key: storage_mode)
     monkeypatch.setattr(archive, "misfit", lambda *a: None)
     files = ["S01E01.srt", "S01E02.srt", "S01E03.srt"]
     assert plugin.pick_file(DownloadResult(files=files, paths=files)) == files[0]

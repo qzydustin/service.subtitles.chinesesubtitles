@@ -207,6 +207,22 @@ def test_subhd_goes_to_the_phone_without_a_request(world):
     assert "1:29:00" in world.seen[1][0] and not world.requests
 
 
+def test_a_subtitle_of_the_users_own(world):
+    world.play("m/Interstellar.2014.mkv", 160)
+    assert world.search(answers=[False]) == [] and world.upload     # no site has any
+    world.uploads = [("mine.zip", zipped({"Interstellar.srt": srt("my own", 160)}))]
+    assert "my own" in world.download("从手机上传字幕")
+    assert world.phone == [200] and not world.requests and not world.seen
+
+
+def test_no_upload_row_for_kodi_to_choose_by_itself(world):
+    world.kodi_settings["subtitles.downloadfirst"] = True
+    world.play("m/Interstellar.2014.mkv", 160)
+    assert world.search(answers=[False]) == [] and not world.upload
+    world.web.works = [INTERSTELLAR]
+    assert world.search() and world.upload
+
+
 def test_closing_the_window_ends_a_search(world):
     breaking_bad(world)
     world.web.on_request = lambda: setattr(world, "window", False)

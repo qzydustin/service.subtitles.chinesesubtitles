@@ -242,6 +242,7 @@ class World:
         self.web, self.root = Web(), tmp_path
         self.seen, self.answers, self.rows = [], [], []
         self.path, self.tag, self.show, self.minutes = "", {}, {}, 47
+        self.kodi_settings = {}
         self.window = True              # the subtitle window is open
         self.uploads, self.phone = [], []    # what the phone sends, and is answered
         self.logs = []
@@ -257,10 +258,12 @@ class World:
         self.path, self.tag, self.show, self.minutes = str(path), tag, show or {}, minutes
 
     def search(self, text=None, answers=()):
-        """The rows of the listing; Counter of the requests in `requests`."""
+        """The sites' rows, without the last one for an upload; Counter of the requests in `requests`."""
         self.rows = self._run(answers, {"action": "search"} if text is None else
                               {"action": "manualsearch", "searchstring": text})
-        return [row.label2 for _, row in self.rows]
+        self.upload = [url for url, _ in self.rows if "action=upload" in url]
+        assert not self.upload or self.rows[-1][0] in self.upload
+        return [row.label2 for url, row in self.rows if url not in self.upload]
 
     def download(self, label, answers=()):
         """The content of the file that Kodi is given for a row, None without one."""
@@ -363,7 +366,9 @@ class World:
                 threading.Thread(target=world._use_phone, args=(self.url,), daemon=True).start()
 
         def jsonrpc(request):
-            return json.dumps({"result": {"tvshowdetails": world.show, "value": 0}})
+            key = json.loads(request)["params"].get("setting")
+            return json.dumps({"result": {"tvshowdetails": world.show,
+                                          "value": world.kodi_settings.get(key, 0)}})
 
         def add(handle, url, listitem, isFolder):
             world.listed.append((url, listitem))
