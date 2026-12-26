@@ -3,8 +3,6 @@
 import os
 
 from core.cache import Cache
-from core.http import NO_PROXY
-from core.models import FORMATS, ORIGINS
 from core.providers.registry import PROVIDERS
 from core.service import Config
 
@@ -44,16 +42,10 @@ def migrate():
     log("settings of the previous major version were reset")
 
 
-def proxy():
-    """Mode 0 (and an address left empty) is Kodi's own proxy, 1 none, 2 the one given."""
-    return {1: NO_PROXY, 2: text("proxy_url")}.get(number("proxy_mode", 0), "")
-
-
 def provider_order():
-    """Every provider in the user's order. A name picked twice counts once
-    and names not picked keep their default place at the end."""
-    picked = [text(f"provider_order_{n + 1}") for n in range(len(PROVIDERS))]
-    return [n for n in dict.fromkeys([*picked, *PROVIDERS]) if n in PROVIDERS]
+    """Every provider, the one that the user prefers first."""
+    first = text("first_provider")
+    return sorted(PROVIDERS, key=lambda name: name != first)
 
 
 def languages():
@@ -63,18 +55,15 @@ def languages():
 
 
 def load():
-    timeout = number("http_timeout", 10)
-    secrets = {"assrt": {"token": text("assrt_token")},
-               "opensubtitles": {"version": VERSION,
-                                 "username": text("opensubtitles_username"),
-                                 "password": text("opensubtitles_password")}}
+    providers = {"assrt": {"token": text("assrt_token")},
+                 "opensubtitles": {"version": VERSION,
+                                   "username": text("opensubtitles_username"),
+                                   "password": text("opensubtitles_password")}}
     return Config(
-        enabled=[n for n in provider_order() if flag(f"{n}_enabled")],
-        providers={n: {"timeout": timeout, **secrets.get(n, {})} for n in PROVIDERS},
+        enabled=[n for n in provider_order() if flag(f"{n}_enabled")], providers=providers,
         prefs={"langs": languages(), "bilingual_only": flag("bilingual_only"),
-               "origins": [x for x in ORIGINS if flag(f"origin_{x}")],
-               "formats": [x for x in FORMATS if flag(f"format_{x}")]},
-        search_time=number("search_time", 25), proxy=proxy())
+               "human_only": not flag("show_ai")},
+        proxy=text("proxy_url"))
 
 
 def cache():

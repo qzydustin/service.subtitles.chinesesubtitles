@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler
 import pytest
 
 from core import http
-from core.http import NO_PROXY, Budget, HttpClient, check_url, redact
+from core.http import Budget, HttpClient, check_url, redact
 from core.models import (AUTH_FAILED, CANCELLED, NETWORK_ERROR, PARSE_ERROR, TIMEOUT,
                          ProviderError)
 
@@ -97,9 +97,6 @@ def test_the_proxy_belongs_to_the_session(site, monkeypatch):
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")     # must lose, lower case included
     site.pages[SITE + "/a"] = (200, {}, b"through the proxy")
     assert client(site).get(SITE + "/a").text == "through the proxy"
-    monkeypatch.setattr(http, "check_url", lambda url: None)
-    site.pages["/direct"] = (200, {}, b"direct")
-    assert HttpClient(Budget(5), proxy=NO_PROXY).get(site.proxy + "/direct").text == "direct"
 
 
 def test_without_a_setting_kodis_proxy_is_used(site, monkeypatch):
@@ -231,19 +228,6 @@ def test_a_silent_server_holds_a_request_no_longer_than_the_budget(site):
     assert time.monotonic() - start < 1
 
 
-def test_the_client_knows_whether_the_site_ever_answered(site):
-    site.pages[SITE + "/silent"] = lambda out: time.sleep(3)
-    site.pages[SITE + "/error"] = (502, {}, b"")
-    c = client(site, timeout=0.2)
-    assert c.answered is None
-    failure(lambda: c.get(SITE + "/silent"))
-    assert c.answered is False
-    c.get(SITE + "/error")
-    assert c.answered is True
-    failure(lambda: c.get(SITE + "/silent"))
-    assert c.answered is True       # a slow page later on does not make the site silent
-
-
 # ---- budget ----
 
 def test_requests_are_spaced(site):
@@ -279,12 +263,6 @@ def test_a_deadline_only_ever_gets_later():
 
 
 # ---- headers ----
-
-def test_retry_after():
-    assert http.retry_after({"Retry-After": " 90 "}) == 90
-    assert http.retry_after({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}) is None
-    assert http.retry_after({}) is None
-
 
 def test_a_file_name_loses_its_html_entities():
     assert http.filename_from_headers('attachment; filename="a&amp;b.srt"') == "a&b.srt"

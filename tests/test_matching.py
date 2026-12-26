@@ -12,7 +12,7 @@ from core.names import parse
 
 
 def eid(namespace, raw, scope, **fields):
-    return identity.make_id(namespace, raw, scope=scope, **{"confidence": 0.9, **fields})
+    return identity.make_id(namespace, raw, scope=scope, **fields)
 
 
 def work(title, provider="zimuku", wid="1", **fields):
@@ -79,10 +79,10 @@ def test_shareable_drops_conflicts_and_other_seasons():
     assert identity.shareable([a, b, kodi], INTERSTELLAR) == [kodi]
     other = eid("douban", "9", SCOPE_SEASON, season=3)
     assert identity.shareable([other], BREAKING_BAD) == []
-    # nor an id of another episode, or one that is too uncertain
+    # nor an id of another episode, or one of unknown scope
     assert identity.shareable([eid("imdb", 1, SCOPE_EPISODE, season=4, episode=12)],
                               BREAKING_BAD) == []
-    assert identity.shareable([eid("imdb", 1, SCOPE_MOVIE, confidence=0.5)], INTERSTELLAR) == []
+    assert identity.shareable([eid("imdb", 1, SCOPE_UNKNOWN)], INTERSTELLAR) == []
 
 
 # ---- works: the rules of design 2.1, first match wins ----
@@ -462,7 +462,7 @@ def test_rank_prefers_language_then_origin_and_drops_twins():
 def test_filters_pass_what_is_unknown():
     subs = [sub("a", langs=["cht"]), sub("b"), sub("c", langs=["chs"], machine_translated=True),
             sub("d", langs=["chs", "eng"], bilingual=True)]
-    assert ranked(INTERSTELLAR, subs, langs=["chs"], origins=["official"]) == ["d", "b"]
+    assert ranked(INTERSTELLAR, subs, langs=["chs"], human_only=True) == ["d", "b"]
     assert ranked(INTERSTELLAR, subs, bilingual_only=True) == ["d"]
 
 
@@ -473,10 +473,10 @@ def test_an_unnamed_chinese_half_passes_and_ranks_with_the_bilingual():
     assert ranked(INTERSTELLAR, subs, langs=["cht"], bilingual_only=True) == ["c", "d"]
 
 
-def test_origins_are_filtered():
-    subs = [sub("a", ai_translated=True), sub("b", machine_translated=True)]
-    assert ranked(INTERSTELLAR, subs, origins=["official"]) == []
-    assert ranked(INTERSTELLAR, subs, origins=["ai"]) == ["a"]
+def test_ai_and_machine_translations_are_filtered():
+    subs = [sub("a", ai_translated=True), sub("b", machine_translated=True), sub("c", origins=["ai"])]
+    assert ranked(INTERSTELLAR, subs, human_only=True) == []
+    assert len(ranked(INTERSTELLAR, subs)) == 3
 
 
 @pytest.mark.parametrize("video, better, worse", [

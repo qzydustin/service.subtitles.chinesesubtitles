@@ -171,7 +171,6 @@ def test_the_json_status_decides(http, status, expected):
     with pytest.raises(ProviderError) as e:
         it.search_subtitles(EPISODE, None, [])
     assert (e.value.status, e.value.reason) == (expected, f"{status} why")
-    assert e.value.retry_after == (60 if expected == RATE_LIMITED else None)
 
 
 @pytest.mark.parametrize("status", [101, 20900])

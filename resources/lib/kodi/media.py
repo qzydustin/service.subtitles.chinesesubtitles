@@ -11,6 +11,7 @@ import xbmcvfs
 from core.identity import make_id
 from core.models import (MOVIE, SCOPE_EPISODE, SCOPE_MOVIE, SCOPE_SERIES, SCOPE_UNKNOWN, TV,
                          MediaContext)
+from core.matching import is_latin
 from core.moviehash import movie_hash
 from core.names import one, parse, parse_path
 
@@ -32,8 +33,8 @@ def from_file(path):
 
 
 def _unique_ids(tag, scope, **fields):
-    ids = (make_id(namespace, tag.getUniqueID(namespace), scope=scope, source="kodi",
-                   confidence=0.95, **fields) for namespace in ("imdb", "tmdb", "douban"))
+    ids = (make_id(namespace, tag.getUniqueID(namespace), scope=scope, source="kodi", **fields)
+           for namespace in ("imdb", "tmdb", "douban"))
     return [i for i in ids if i]
 
 
@@ -71,6 +72,15 @@ def file_name(path):
     return os.path.basename(plain_path(path))
 
 
+def _release_title(name, *known):
+    """[the Latin title in a file's name], when Kodi knows none: many libraries
+    are all Chinese, and sites translate titles in different ways. Only of a
+    name that reads like a release, unlike "movie" and "01 - Pilot"."""
+    if any(map(is_latin, known)) or not (name.year or name.seasons or name.release.resolution):
+        return []
+    return list(filter(is_latin, name.titles))[:1]
+
+
 def current():
     """MediaContext of the playing video, or None when nothing plays."""
     path = playing_path()
@@ -88,10 +98,11 @@ def current():
     names = ("", filename, os.path.splitext(filename)[0])
     if not tvshow and not original and (title in names or urllib.parse.unquote(title) in names):
         return from_file(plain_path(path))
-    year = tag.getYear() or None
+    year, named = tag.getYear() or None, parse(filename)
     if not tvshow:
         # sites list bilingual titles, so both names matter
-        return MediaContext(MOVIE, title or original, original, year=year, video_filename=filename,
+        return MediaContext(MOVIE, title or original, original, _release_title(named, title, original),
+                            year=year, video_filename=filename,
                             external_ids=_unique_ids(tag, SCOPE_MOVIE))
     season, episode = tag.getSeason(), tag.getEpisode()
     episode = episode if episode > 0 else None
@@ -100,12 +111,12 @@ def current():
     # outside the library an add-on may have put the series' id on the episode
     ids = _unique_ids(tag, SCOPE_EPISODE if show else SCOPE_UNKNOWN, season=season,
                       episode=episode)
-    ids += filter(None, (make_id(k, v, scope=SCOPE_SERIES, source="kodi", confidence=0.95)
+    ids += filter(None, (make_id(k, v, scope=SCOPE_SERIES, source="kodi")
                          for k, v in show.get("uniqueid", {}).items()
                          if k in ("imdb", "tmdb", "douban")))
-    named = parse(filename)
+    original = show.get("originaltitle", "").strip()
     absolute = None if named.seasons or one(named.episodes) == episode else one(named.episodes)
-    return MediaContext(TV, tvshow, show.get("originaltitle", "").strip(),
+    return MediaContext(TV, tvshow, original, _release_title(named, tvshow, original),
                         year=show.get("year") or year, season=season, episode=episode,
                         absolute_episode=absolute, video_filename=filename,
                         external_ids=ids)

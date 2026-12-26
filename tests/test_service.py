@@ -7,7 +7,7 @@ import time
 import pytest
 
 from core import identity, service
-from core.cache import DOWNLOAD, SEARCH, SILENCE, Cache, media_key
+from core.cache import Cache, media_key
 from core.models import (AUTH_FAILED, CANCELLED, CHALLENGE_REQUIRED, DISABLED, MOVIE,
                          NETWORK_ERROR, NO_RESULTS, NOT_CONFIGURED, OK, PARSE_ERROR, RATE_LIMITED,
                          SCOPE_MOVIE, TIMEOUT, TV, UNDECIDED, DownloadedFile, MediaContext,
@@ -17,7 +17,7 @@ from core.providers.base import Capabilities, Provider
 MEDIA = MediaContext(MOVIE, "星际穿越", "Interstellar", year=2014)
 FILM = MediaContext(MOVIE, "某片")
 BY_ID = Capabilities(works=True, id_namespaces=("imdb",))
-IMDB = identity.make_id("imdb", 816692, scope=SCOPE_MOVIE, confidence=0.9, source="a")
+IMDB = identity.make_id("imdb", 816692, scope=SCOPE_MOVIE, source="a")
 
 
 class Fake(Provider):
@@ -28,7 +28,6 @@ class Fake(Provider):
 
     def _count(self, what):
         type(self).calls = [*getattr(type(self), "calls", []), what]
-        self.http.answered = True
 
     def discover_works(self, media, ids):
         self._count("discover")
@@ -48,12 +47,6 @@ class Fake(Provider):
 
 def search(s, media, choose=None, playing=None):
     return s.search(media, media_key(playing or media), choose)
-
-
-def silent(self, *args):
-    """A site that a request went to and nothing came back from."""
-    self.http.answered = False
-    raise ProviderError(TIMEOUT)
 
 
 def after(event, call=lambda self, *args: []):
@@ -266,49 +259,47 @@ def test_a_second_search_comes_from_the_cache(run):
     assert [x.title for x in second.subtitles] == [x.title for x in first.subtitles]
 
 
-def test_a_rate_limit_outlives_the_search(run):
-    s = run(("a", {"discover_works": raising(ProviderError(RATE_LIMITED, retry_after=600))}))
-    assert statuses(search(s, MEDIA)) == {"a": RATE_LIMITED}
-    s.fakes["a"].discover_works = raising(AssertionError("asked during the cooldown"))
-    assert statuses(search(s, MEDIA)) == {"a": RATE_LIMITED}
+@pytest.mark.parametrize("status", [RATE_LIMITED, TIMEOUT])
+def test_a_site_that_failed_is_asked_again_at_once(run, status, tmp_path):
+    def fail(self, *args):
+        self._count("asked")
+        raise ProviderError(status)
+
+    s = run(("a", {"discover_works": fail, "download": fail}), ("b", {}))
+    for n in (1, 2):
+        assert statuses(search(s, MEDIA)) == {"a": status, "b": OK}
+        assert s.download("a", "1", str(tmp_path)).status == status
+        assert s.fakes["a"].calls == ["asked"] * 2 * n
 
 
-def test_a_silent_site_is_not_waited_for_again(run):
-    s = run(("a", {"discover_works": silent}), ("b", {}))
-    assert statuses(search(s, MEDIA)) == {"a": TIMEOUT, "b": OK}
-    until = s.cache._run(("SELECT until FROM cooldowns", ()))
-    s.fakes["a"].discover_works = raising(AssertionError("asked again at once"))
-    s.fakes["b"].search_subtitles = lambda self, *args: self._count("list") or []
-    s.cache.forget_works(media_key(MEDIA))      # so that b is asked, and answers
-    assert statuses(search(s, MEDIA)) == {"a": TIMEOUT, "b": NO_RESULTS}
-    assert s.cache._run(("SELECT until FROM cooldowns", ())) == until     # not put off for ever
+def test_a_work_site_is_asked_again_with_a_learnt_title(run):
+    """A site that translates the title in its own way is found at the first
+    search, not only once the next one starts with what this one has learnt."""
+    asked = []
+
+    def discover(self, media, ids):
+        asked.append(media.titles)
+        found = "Cyberpunk: Edgerunners" in media.titles
+        return [[WorkCandidate("b", "1", "赛博朋克：边缘跑手 Cyberpunk: Edgerunners", year=2022)]
+                if found else []]
+
+    s = run(("a", {"works": [("赛博朋克：边缘行者 Cyberpunk: Edgerunners", 2022)]}),
+            ("b", {"discover_works": discover}))
+    media = MediaContext(TV, "赛博朋克：边缘行者", "赛博朋克：边缘行者", year=2022, season=1, episode=1)
+    assert statuses(search(s, media)) == {"a": OK, "b": OK}
+    assert asked == [["赛博朋克：边缘行者"], ["Cyberpunk: Edgerunners"]]
 
 
-def test_a_site_that_answered_is_never_marked_silent(run):
-    def slow_list(self, *args):
-        raise ProviderError(TIMEOUT, "time budget used up")
-
-    s = run(("a", {"search_subtitles": slow_list}), ("b", {}))
-    assert statuses(search(s, MEDIA)) == {"a": TIMEOUT, "b": OK}
-    assert s.cache.cooldown("a", SILENCE) == 0
-
-
-def test_nobody_is_skipped_when_the_network_was_down(run):
-    s = run(("a", {"discover_works": silent}), ("b", {"discover_works": silent}))
-    report = search(s, MEDIA)
-    assert statuses(report) == {"a": TIMEOUT, "b": TIMEOUT} and not report.answered
-    assert s.cache.cooldown("a", SILENCE) == s.cache.cooldown("b", SILENCE) == 0
-
-
-@pytest.mark.parametrize("stated, kept", [(600, 600), (None, service.DEFAULT_COOLDOWN)])
-def test_a_rate_limit_lasts_as_long_as_the_site_says(run, stated, kept):
-    s = run(("a", {"discover_works": raising(ProviderError(RATE_LIMITED, retry_after=stated))}))
-    search(s, MEDIA)
-    assert kept - 5 < s.cache.cooldown("a", SEARCH) <= kept
+def test_a_wrong_title_in_the_file_name_does_not_hide_the_right_one(run):
+    asked = []
+    s = run(("a", {}), ("b", {"works": [], "discover_works": lambda self, media, ids:
+                              asked.append(media.titles) or []}))
+    search(s, MediaContext(MOVIE, "星际穿越", aliases=["Rubbish"], year=2014))
+    assert asked == [["星际穿越", "Rubbish"], ["Interstellar"]]
 
 
 def imdb(number, source):
-    return identity.make_id("imdb", number, scope=SCOPE_MOVIE, confidence=0.95, source=source)
+    return identity.make_id("imdb", number, scope=SCOPE_MOVIE, source=source)
 
 
 def says(**fields):
@@ -475,7 +466,7 @@ def test_a_text_hit_does_not_decide_for_the_others(run):
 
 
 def test_a_hit_with_a_known_id_vouches_for_its_other_ids(run):
-    tmdb = identity.make_id("tmdb", 157336, scope=SCOPE_MOVIE, confidence=0.95, source="kodi")
+    tmdb = identity.make_id("tmdb", 157336, scope=SCOPE_MOVIE, source="kodi")
     by_id = {"capabilities": BY_ID,
              "discover_works": lambda self, media, ids: self._count(
                  tuple(i.value for i in ids if i.namespace == "imdb")) or []}
@@ -495,28 +486,6 @@ def test_only_a_new_latin_title_is_worth_a_second_text_search(run, title, origin
                    lambda self, media, *rest: asked.append(media.original_title) or []}))
     search(s, MediaContext(TV, title, original, year=2021, season=1, episode=1))
     assert asked == seen
-
-
-def test_cached_results_are_shown_during_a_rate_limit(run):
-    s = run(("a", {}), ("b", {"capabilities": Capabilities()}))
-    search(s, MEDIA)
-    for name in ("a", "b"):
-        s.cache.set_cooldown(name, SEARCH, 600)
-    assert statuses(search(s, MEDIA)) == {"a": OK, "b": OK}
-
-
-def test_a_download_limit_is_remembered_apart_from_the_search(run, tmp_path):
-    calls = []
-
-    def download(self, ref):
-        calls.append(ref)
-        raise ProviderError(RATE_LIMITED, "HTTP 429", retry_after=86400)
-
-    s = run(("a", {"download": download}))
-    assert [s.download("a", "1", str(tmp_path)).status for _ in "ab"] == [RATE_LIMITED] * 2
-    assert calls == ["1"] and statuses(search(s, MEDIA)) == {"a": OK}
-    # the user may sign in meanwhile, so a daily quota is not waited out
-    assert 0 < s.cache.cooldown("a", DOWNLOAD) <= 900
 
 
 def test_the_proxy_reaches_the_providers_client(run, monkeypatch):
@@ -708,7 +677,7 @@ def test_a_cut_off_page_ends_a_stopped_provider(run):
 # ---- what makes a second search ----
 
 def test_a_site_is_not_searched_again_with_its_own_id(run):
-    tmdb = identity.make_id("tmdb", 157336, scope=SCOPE_MOVIE, confidence=.95, source="kodi")
+    tmdb = identity.make_id("tmdb", 157336, scope=SCOPE_MOVIE, source="kodi")
     s = run(("b", text_hit(tmdb, imdb(816692, "b"))))
     search(s, dataclasses.replace(MEDIA, external_ids=[tmdb]))
     assert len(s.fakes["b"].calls) == 1
@@ -730,20 +699,20 @@ def test_a_work_without_subtitles_is_not_searched_again(run):
 
 
 def test_a_search_by_id_is_not_repeated_with_another_id(run):
-    tmdb = identity.make_id("tmdb", 157336, scope=SCOPE_MOVIE, confidence=.95, source="a")
+    tmdb = identity.make_id("tmdb", 157336, scope=SCOPE_MOVIE, source="a")
     s = run(("a", {"ids": [tmdb]}),
             ("b", {"capabilities": Capabilities(id_namespaces=("imdb", "tmdb"))}))
     search(s, dataclasses.replace(MEDIA, external_ids=[imdb(816692, "kodi")]))
     assert len(s.fakes["b"].calls) == 1
 
 
-def test_a_new_title_is_only_for_text_searches_that_found_nothing(run):
+def test_a_new_title_is_only_for_searches_that_found_nothing(run):
     s = run(("a", {}), ("hit", {"capabilities": Capabilities(), "search_subtitles":
                                 lambda self, *args: self._count("list") or [
                                     SubtitleCandidate("hit", "1", "星际穿越.2014")]}),
             ("works", {"works": []}))
     search(s, MediaContext(MOVIE, "星际穿越", year=2014))
-    assert s.fakes["hit"].calls == ["list"] and s.fakes["works"].calls == ["discover"]
+    assert s.fakes["hit"].calls == ["list"] and s.fakes["works"].calls == ["discover"] * 2
 
 
 def test_an_id_found_elsewhere_saves_the_question(run):
@@ -766,7 +735,7 @@ def test_a_second_search_only_has_what_the_first_had_not(run):
 
     caps = {"capabilities": Capabilities(id_namespaces=("imdb", "tmdb")),
             "search_subtitles": by_text}
-    tmdb = identity.make_id("tmdb", 157336, scope=SCOPE_MOVIE, confidence=.95, source="kodi")
+    tmdb = identity.make_id("tmdb", 157336, scope=SCOPE_MOVIE, source="kodi")
     media = MediaContext(MOVIE, "星际穿越", year=2014, external_ids=[tmdb])
     s = run(("a", {"ids": [IMDB]}), ("b", caps))
     search(s, media)

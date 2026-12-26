@@ -9,7 +9,6 @@ from .models import (SCOPE_EPISODE, SCOPE_MOVIE, SCOPE_SEASON, SCOPE_UNKNOWN, TV
                      ExternalId)
 
 TRUSTED = ("kodi", "user")  # sources that outweigh what a site says
-SHARE_CONFIDENCE = 0.8   # below this an id is kept as evidence but never searched with
 
 _HOSTS = (("imdb.com", "imdb", re.compile(r"/title/(tt\d+)")),
           ("douban.com", "douban", re.compile(r"/(?:subject|movie)/(\d+)")),
@@ -27,9 +26,8 @@ def normalize(namespace, raw):
 
 
 def make_id(namespace, raw, **fields):
-    """ExternalId with a normalised value and the raw text as evidence, or None."""
+    """ExternalId with a normalised value, or None."""
     value = normalize(namespace, raw)
-    fields.setdefault("evidence", str(raw))
     return ExternalId(namespace, value, **fields) if value else None
 
 
@@ -40,7 +38,7 @@ def id_from_url(url, **fields):
     for domain, namespace, path_re in _HOSTS:
         if host == domain or host.endswith("." + domain):
             m = path_re.search(parts.path)
-            return make_id(namespace, m.group(1), evidence=url, **fields) if m else None
+            return make_id(namespace, m.group(1), **fields) if m else None
     return None
 
 
@@ -54,13 +52,12 @@ def page_ids(urls, provider, media_type, season):
     """
     found = {}
     for url in urls:
-        eid = id_from_url(url, source=provider, confidence=0.9)
+        eid = id_from_url(url, source=provider)
         if not eid:
             continue
         if media_type == TV:
-            eid = (replace(eid, scope=SCOPE_SEASON, season=season)
-                   if eid.namespace == "douban" and season is not None
-                   else replace(eid, confidence=0.5))
+            if eid.namespace == "douban" and season is not None:
+                eid = replace(eid, scope=SCOPE_SEASON, season=season)
         elif media_type:
             eid = replace(eid, scope=SCOPE_MOVIE)
         found.setdefault((eid.namespace, eid.value), eid)
@@ -84,14 +81,14 @@ def relation(a, b):
 def shareable(ids, media):
     """The ids that may drive another provider's search.
 
-    Needs a known scope, enough confidence and, for season and episode ids,
-    the season and episode being played. When two sources put different
-    values in one slot, an id from Kodi or the user wins; otherwise the slot
-    is dropped, because nothing says which site is wrong.
+    Needs a known scope and, for season and episode ids, the season and
+    episode being played. When two sources put different values in one slot,
+    an id from Kodi or the user wins; otherwise the slot is dropped, because
+    nothing says which site is wrong.
     """
     slots = {}
     for eid in ids:
-        if eid.scope == SCOPE_UNKNOWN or eid.confidence < SHARE_CONFIDENCE:
+        if eid.scope == SCOPE_UNKNOWN:
             continue
         if eid.scope in (SCOPE_SEASON, SCOPE_EPISODE) and eid.season != media.season:
             continue
@@ -102,7 +99,7 @@ def shareable(ids, media):
     for group in slots.values():
         trusted = [e for e in group if e.source in TRUSTED] or group
         if len({e.value for e in trusted}) == 1:
-            out.append(max(trusted, key=lambda e: e.confidence))
+            out.append(trusted[0])
     return out
 
 

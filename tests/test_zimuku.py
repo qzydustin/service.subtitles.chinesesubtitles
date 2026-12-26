@@ -78,7 +78,7 @@ class SearchHttp(FakeHttp):
 
 
 def search(media, results):
-    """(the works that each query found, the queries)."""
+    """(the works on each result page, the queries)."""
     provider = make({})
     provider.http = SearchHttp(results)
     return list(provider.discover_works(media, [])), provider.http.queries
@@ -115,31 +115,43 @@ def page(number, following=None):
 QUERY = f"{SITE}/search?q=x&chost=zimuku.org"
 
 
+def ids(pages):
+    return [[w.provider_work_id for w in works] for works in pages]
+
+
 def test_search_follows_the_pages_that_are_linked():
     provider = make({QUERY: page(1, 2), QUERY + "&p=2": page(2)})
-    assert [w.provider_work_id for w in provider._search("x")] == ["1", "0", "2"]
+    assert ids(provider._search("x")) == [["1", "0"], ["2", "0"]]
     assert provider.http.urls == [QUERY, QUERY + "&p=2"]
-    provider = make({QUERY: page(1)})
-    assert len(provider._search("x")) == 2 and provider.http.urls == [QUERY]
+    provider = make({QUERY: page(1, 2)})
+    assert ids([next(provider._search("x"))]) == [["1", "0"]]
+    assert provider.http.urls == [QUERY]        # the next page waits until it is asked for
 
 
 def test_three_pages_of_a_query_and_six_of_a_search():
     provider = make({QUERY: page(1, 2), **{f"{QUERY}&p={n}": page(n, n + 1) for n in (2, 3, 4)}})
-    assert len(provider._search("x")) == 4 and len(provider.http.calls) == 3
-    provider._search("x")
-    assert provider._search("x") == [] and len(provider.http.calls) == 6
+    assert [len(list(provider._search("x"))) for _ in range(3)] == [3, 3, 0]
+    assert len(provider.http.calls) == 6
 
 
 @pytest.mark.parametrize("second", [(502, "bad gateway"), "<p>maintenance</p>"])
-def test_a_failing_later_page_keeps_the_first(second):
-    assert len(make({QUERY: page(1, 2), QUERY + "&p=2": second})._search("x")) == 2
+def test_a_failing_later_page_comes_after_the_first(second):
+    pages = make({QUERY: page(1, 2), QUERY + "&p=2": second})._search("x")
+    assert ids([next(pages)]) == [["1", "0"]]
+    with pytest.raises(ProviderError):
+        next(pages)     # find_work goes on with what it has
 
 
 def test_an_unknown_search_page_is_not_no_results():
-    assert make({QUERY: FORM})._search("x") == []
+    assert list(make({QUERY: FORM})._search("x")) == [[]]
     with pytest.raises(ProviderError) as e:
-        make({QUERY: "<p>maintenance</p>"})._search("x")
+        next(make({QUERY: "<p>maintenance</p>"})._search("x"))
     assert e.value.status == PARSE_ERROR
+
+
+def test_a_later_season_is_not_searched_with_the_year_of_the_first():
+    first, second = (MediaContext(TV, "a", year=2008, season=n) for n in (1, 2))
+    assert search(first, {})[1] == ["a 2008", "a"] and search(second, {})[1] == ["a"]
 
 
 # ---- work page ----
@@ -233,6 +245,14 @@ def test_challenge_is_answered_and_the_page_read_again():
     assert bytes.fromhex(answer[1]["security_verify_img"]).decode().startswith("0")
 
 
+def test_the_page_that_reloads_itself_is_followed():
+    """No image: its script only sends the screen size along."""
+    provider = make({WORK_URL: [(404, "<script>function stringToHex(str){}</script>"),
+                                fixture("work_tv.html")]})
+    assert provider.verify_work(WorkCandidate("zimuku", "27246")).season == 4
+    assert provider.http.calls[1][1] == {"security_verify_data": b"1920,1080".hex()}
+
+
 def test_challenge_stops_after_three_answers():
     detail = f"{SITE}/detail/7.html"
     provider = make({detail: (404, CHALLENGE)})
@@ -243,7 +263,6 @@ def test_challenge_stops_after_three_answers():
 
 
 @pytest.mark.parametrize("page", [
-    "<script>function stringToHex(str){}</script>",             # no image at all
     '<img class="verifyimg" src="/other.png">',
     '<img class="verifyimg" src="data:image/bmp;base64,Qk0=">'])
 def test_an_unreadable_challenge_is_not_answered(page):

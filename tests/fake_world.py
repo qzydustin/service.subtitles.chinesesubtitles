@@ -85,6 +85,7 @@ class Web:
         self.works, self.assrt_rows, self.os_rows = [], [], []
         self.files = {}         # url -> bytes
         self.down = set()       # sites that do not answer
+        self.slow = {}          # site -> seconds until it answers
         self.challenge = False  # Zimuku asks for digits that nobody can read before a download
         self.log = []           # the site of every request
         self.on_request = lambda: None
@@ -95,6 +96,7 @@ class Web:
         site = HOSTS.get(parts.hostname, parts.hostname)
         self.log.append(site)
         self.on_request()
+        time.sleep(self.slow.get(site, 0))
         if site in self.down:
             raise requests.ConnectTimeout
         path, query = urllib.parse.unquote(parts.path), dict(urllib.parse.parse_qsl(parts.query))
@@ -227,7 +229,7 @@ def packed(quoted):
 
 def listdir(path):
     if path.startswith("rar://"):
-        return [], list(packed(path[len("rar://"):]))
+        return [], list(packed(path[len("rar://"):].rstrip("/")))
     return [], sorted(os.listdir(path)) if os.path.isdir(path) else []
 
 

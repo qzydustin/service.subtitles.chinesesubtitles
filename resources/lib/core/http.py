@@ -20,9 +20,7 @@ UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
 BROWSER_HEADERS = {'User-Agent': UA,
                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'}
-NO_PROXY = "none"     # as the proxy: connect directly, whatever the environment says
 MAX_REDIRECTS = 5
-CONNECT_TIME = 5       # seconds; a site that is up accepts at once
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 64 * 1024 * 1024
 
@@ -112,21 +110,19 @@ class HttpClient:
     `headers` in the constructor go out with every request. Secrets are
     passed per call as `auth`: they are dropped when a redirect leaves the
     host, and nothing here logs headers, queries or bodies. `proxy` is an
-    address, NO_PROXY, or "" for the one in the environment, where Kodi puts
-    its own. The environment is never written: all of Kodi shares it.
+    address, or "" for the one in the environment, where Kodi puts its own.
+    The environment is never written: all of Kodi shares it.
     """
 
     def __init__(self, budget, headers=None, timeout=10, interval=0.0, log=noop_log,
                  proxy=""):
         self.budget, self.timeout, self.interval, self.log = budget, timeout, interval, log
-        self.answered = None    # whether the site ever sent a response, None before a request
         self._last = 0.0
         self._session = requests.Session()
         self._session.headers.update(BROWSER_HEADERS if headers is None else headers)
         if proxy:
             self._session.trust_env = False
-            if proxy != NO_PROXY:
-                self._session.proxies = {"http": proxy, "https": proxy}
+            self._session.proxies = {"http": proxy, "https": proxy}
 
     def get(self, url, **kwargs):
         return self.request("GET", url, **kwargs)
@@ -166,13 +162,10 @@ class HttpClient:
         for attempt in (1, 2):
             self.budget.spend()
             self._last = time.monotonic()
-            self.answered = bool(self.answered)
             timeout = max(0.1, min(self.timeout, self.budget.remaining()))
-            timeout = min(CONNECT_TIME, timeout), timeout
             try:
                 with self._session.request(method, url, json=json, headers=headers, stream=True,
                                            allow_redirects=False, timeout=timeout) as resp:
-                    self.answered = True
                     return Response(resp.status_code, resp.headers, self._read(resp, max_bytes),
                                     url)
             except (requests.Timeout, ReadTimeoutError):
@@ -202,19 +195,13 @@ class HttpClient:
             chunks.append(chunk)
 
 
-def retry_after(headers):
-    """Seconds of a Retry-After header, or None (the date form is not used by our sites)."""
-    value = (headers.get("Retry-After") or "").strip()
-    return int(value) if value.isdigit() else None
-
-
 def ok(resp):
     """The response itself when it is a 2xx, else the matching ProviderError.
     403 is left to the provider to interpret first: it may be a challenge."""
     if 200 <= resp.status < 300:
         return resp
     if resp.status == 429:
-        raise ProviderError(RATE_LIMITED, "HTTP 429", retry_after=retry_after(resp.headers))
+        raise ProviderError(RATE_LIMITED, "HTTP 429")
     if resp.status == 401:
         raise ProviderError(AUTH_FAILED, "HTTP 401")
     raise ProviderError(NETWORK_ERROR, f"HTTP {resp.status}")

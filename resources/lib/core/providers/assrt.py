@@ -3,7 +3,7 @@
 import re
 import urllib.parse
 
-from ..http import MAX_FILE_BYTES, filename_from_headers, ok, retry_after
+from ..http import MAX_FILE_BYTES, filename_from_headers, ok
 from ..matching import release_titles
 from ..models import (AUTH_FAILED, DOWNLOAD_UNAVAILABLE, FORMATS, NETWORK_ERROR, NO_RESULTS,
                       PARSE_ERROR, RATE_LIMITED, TV, DownloadedFile, ProviderError,
@@ -16,7 +16,6 @@ SITE_URL = "https://assrt.net/"  # how the public pages group their ids is not d
 PAGE_SIZE = 15                   # the most one search returns
 MAX_QUERIES = 2                  # of one step
 MAX_SEARCHES = 3                 # of a whole search: measured, the quota is 5 a minute
-QUOTA_WINDOW = 60                # seconds
 STATUSES = {1: AUTH_FAILED, 20001: AUTH_FAILED, 30900: RATE_LIMITED,
             101: NO_RESULTS, 20900: NO_RESULTS}  # 101: the keyword is too short
 SUBTYPES = {"subrip": "srt", "srt": "srt", "ass": "ass", "ssa": "ssa", "vobsub": "sub",
@@ -71,8 +70,7 @@ class Assrt(Provider):
         if status == 0:
             return data
         kind = STATUSES.get(status, NETWORK_ERROR if 30000 <= status < 40000 else PARSE_ERROR)
-        raise ProviderError(kind, f"{status} {data.get('errmsg', '')}".strip(), retry_after=(
-            retry_after(resp.headers) or QUOTA_WINDOW) if kind == RATE_LIMITED else None)
+        raise ProviderError(kind, f"{status} {data.get('errmsg', '')}".strip())
 
     # ---- search ----
 

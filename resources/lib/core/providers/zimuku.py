@@ -19,7 +19,8 @@ BASE_URL = "https://zimuku.org"
 MAX_PAGES = 3        # of one query
 MAX_QUERIES = 4
 MAX_SEARCH_PAGES = 6     # of all queries of a search
-MAX_ANSWERS = 3      # to the digit image, per page
+MAX_ANSWERS = 3      # to the firewall, per page
+SCREEN = "1920,1080"
 MAX_LINES = 6        # download lines (mirrors) tried for one file; the backups come last
 # flag icon -> what its label would say
 ICONS = {"china": "简体", "hongkong": "繁體", "uk": "英文", "jollyroger": "双语"}
@@ -127,33 +128,38 @@ class Zimuku(Provider):
         self._searches_left = MAX_SEARCH_PAGES
 
     def _get(self, path, page_url="", **kwargs):
-        """GET through the site's Yunsuo firewall, which may ask for the
-        digits of an image; the session cookie then remembers the answer.
-        The challenge comes with an error status, so it is looked for first."""
+        """GET through the site's Yunsuo firewall; its session cookies then
+        remember the answer. The firewall's pages come with an error status,
+        so they are looked for first."""
         url = urllib.parse.urljoin(BASE_URL, path)
         for answered in range(MAX_ANSWERS + 1):
             resp = self.http.get(url, **kwargs)
             if b'class="verifyimg"' not in resp.content and b"stringToHex(" not in resp.content:
                 return ok(resp)
-            digits = self._read_digits(resp)
-            if not digits or answered == MAX_ANSWERS:
+            answer = self._answer(resp)
+            if not answer or answered == MAX_ANSWERS:
                 break
-            self.http.get(url, params={"security_verify_img": digits.encode().hex()}, **kwargs)
+            self.http.get(url, params=answer, **kwargs)
         raise ProviderError(CHALLENGE_REQUIRED, "网站验证码", page_url=page_url or url)
 
     @staticmethod
-    def _read_digits(resp):
+    def _answer(resp):
+        """What the firewall's page asks for: the digits of an image, or only
+        the screen size that its script sends along when it reloads the page."""
         img = _soup(resp).find(class_="verifyimg")
-        _, found, data = (img.get("src", "") if img else "").partition("data:image/bmp;base64,")
+        if not img:
+            return {"security_verify_data": SCREEN.encode().hex()}
+        _, found, data = img.get("src", "").partition("data:image/bmp;base64,")
         try:
-            return ZimukuSolver(data).recognize() if found else ""
+            return {"security_verify_img": ZimukuSolver(data).recognize().encode().hex()} \
+                if found else {}
         except (ValueError, IndexError):     # not the image we know, or a truncated one
-            return ""
+            return {}
 
     # ---- search ----
 
     def discover_works(self, media, ids):
-        """One list per rung of a query ladder.
+        """One list per result page, down a ladder of queries.
 
         Measured: the bilingual title leaves few junk rows ("Friends" alone:
         100 works; "老友记 Friends": 11) and a year pins remakes ("悲惨世界
@@ -164,28 +170,21 @@ class Zimuku(Provider):
         """
         titles = media.titles
         both = " ".join(titles[:2])
-        ladder = ([f"{both} {media.year}"] if media.year else []) + [both, *titles]
+        # Kodi dates a series by its first season, so for a later one the year is wrong
+        dated = media.year and (media.season or 0) < 2
+        ladder = ([f"{both} {media.year}"] if dated else []) + [both, *titles]
         for query in list(dict.fromkeys(filter(None, ladder)))[:MAX_QUERIES]:
-            yield self._search(query)
+            yield from self._search(query)
 
     def _search(self, query):
-        """Works of the first result pages. Words are AND-matched."""
-        works = {}
+        """One list of works per result page. Words are AND-matched."""
         for number in range(1, min(MAX_PAGES, self._searches_left) + 1):
             self._searches_left -= 1
             params = {"q": query, "chost": "zimuku.org", **({"p": number} if number > 1 else {})}
-            try:
-                soup = _soup(self._get("/search?" + urllib.parse.urlencode(params)))
-            except ProviderError:
-                if works:
-                    break                # the pages already read are still good
-                raise
-            items = soup.select("div.item")
-            if not items:
-                if not soup.select_one('input[name="q"]'):    # every real page has the search box
-                    if not works:
-                        raise ProviderError(PARSE_ERROR, "unknown search page")
-                break
+            soup = _soup(self._get("/search?" + urllib.parse.urlencode(params)))
+            if not soup.select_one('div.item, input[name="q"]'):  # real pages have the search box
+                raise ProviderError(PARSE_ERROR, "unknown search page")
+            works = {}
             for link in soup.select("div.item div.title p.tt a[href]"):
                 m = re.search(r"/subs/(\d+)\.html", link["href"])
                 title = link.get_text(" ", strip=True)
@@ -196,10 +195,10 @@ class Zimuku(Provider):
                 works.setdefault(m.group(1), WorkCandidate(
                     self.name, m.group(1), title, year=stated.year, season=season,
                     media_type=None if season is None else TV))
+            yield list(works.values())
             pages = (urllib.parse.urlsplit(a["href"]).query for a in soup.select("a[href*='p=']"))
             if not any(urllib.parse.parse_qs(q).get("p") == [str(number + 1)] for q in pages):
                 break
-        return list(works.values())
 
     # ---- work page ----
 
@@ -308,7 +307,7 @@ class Zimuku(Provider):
                 ("download", lambda: self._lines(HEALTH_SID))]
 
     def _check_search(self):
-        if not self._search("Interstellar"):
+        if not next(self._search("Interstellar")):
             raise ProviderError(PARSE_ERROR, "no rows for a known title")
 
     def _check_detail(self):

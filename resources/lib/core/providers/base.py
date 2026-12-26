@@ -46,7 +46,7 @@ class Provider:
     # ---- search ----
 
     def discover_works(self, media, ids):
-        """Yield one list of WorkCandidates per query, best query first. The
+        """Yield one list of WorkCandidates per result page, best query first. The
         next is only asked for while no work is likely, so a provider need not
         judge what it found. `ids` are the shareable ExternalIds; a work that
         can be opened by one comes first. Only called when capabilities.works.

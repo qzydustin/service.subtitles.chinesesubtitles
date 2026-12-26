@@ -239,9 +239,10 @@ def answer_among(media, answer, works):
 
 
 def means(typed, media):
-    """Whether a title the user typed means the media itself: the season is the
+    """Whether a title the user typed means the media itself: the numbers are the
     same, and a site's listing with that title and year would be taken for it."""
-    return typed.season == media.season and verdict(media, WorkCandidate(
+    numbers = (typed.season, typed.episode) == (media.season, media.episode)
+    return numbers and verdict(media, WorkCandidate(
         "", "", typed.title, year=typed.year, media_type=typed.media_type,
         season=typed.season)) >= LIKELY
 
@@ -374,11 +375,12 @@ def _origins(sub):
 
 def allowed(sub, prefs):
     """The user's filters. A subtitle that says nothing about a property passes it."""
-    if prefs.get("bilingual_only") and not sub.bilingual:
+    if prefs.get("bilingual_only") and not sub.bilingual \
+            or prefs.get("human_only") and _origins(sub) & {"ai", "machine"}:
         return False
-    return all(not want or not have or set(want) & set(have) for want, have in (
-        (prefs.get("langs"), () if hides_chinese(sub.langs, sub.bilingual) else sub.langs),
-        (prefs.get("formats"), sub.formats), (prefs.get("origins"), _origins(sub))))
+    langs = prefs.get("langs")
+    return not langs or not sub.langs or hides_chinese(sub.langs, sub.bilingual) \
+        or bool(set(langs) & set(sub.langs))
 
 
 def _language_tier(sub):
@@ -391,8 +393,8 @@ def _language_tier(sub):
 def rank_subtitles(media, subs, prefs, order, log=noop_log):
     """Filter, score, group by provider in the user's order, best first.
 
-    prefs: langs, formats and origins (lists of allowed codes) and
-    bilingual_only. order: provider names.
+    prefs: langs (a list of allowed codes), bilingual_only and human_only.
+    order: provider names.
     """
     video = parse(media.video_filename)
     kept = {}

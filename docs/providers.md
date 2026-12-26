@@ -8,7 +8,7 @@
 
 - 已知的失败都抛出 `ProviderError`，状态码见 `models.py`。未预料的异常由 `Service` 记为 `parse_error`，不影响其他源。
 - `http.ok` 的默认映射：429 是 `rate_limited`，401 是 `authentication_failed`，其他非 2xx 是 `network_error`。
-- `rate_limited` 会让该源进入冷却，时长取 `retry_after`，没有时为 60 秒。搜索和下载分开冷却；下载最多等 15 分钟，因为用户可能中途登录。
+- 失败不会让插件暂停访问该源，下一次搜索或下载照常请求；一次搜索内不重试限流。
 - `challenge_required` 必须带上人可以打开的官方页面 `page_url`，供手机辅助下载使用。
 
 | 源 | 搜索方式 | 可用于查找的外部 ID | 凭证 |
@@ -30,12 +30,12 @@
 | 详情页 | `/detail/{id}.html` | `li.dlsub a[href*="/dld/"]` |
 | 下载线路 | `/dld/…` | `a[rel~="nofollow"][href]`，有含 `/download/` 的地址时只用这些，最多试 6 条 |
 
-- 查询依次为「片名 原名 年份」「片名 原名」和各个片名，最多 4 个查询，有了很可能的作品就停止。每个查询最多 3 页，一次搜索最多 6 页；页面上有下一页的链接才翻页。季不写进查询词。
+- 查询依次为「片名 原名 年份」「片名 原名」和各个片名，最多 4 个查询，有了很可能的作品就停止。每个查询最多 3 页，一次搜索最多 6 页；页面上有下一页的链接才翻页。有了很可能的作品就不再翻页。第二季以后的查询不带年份，因为 Kodi 给的是首播年份。季不写进查询词。
 - 语言图标的文字依次取 `data-original-title`、`alt`、`title`，都为空时看图标文件名。
-- 网站的防火墙可能返回 5 位数字的图片。`ZimukuSolver` 在本机用模板比对识别并应答，每个页面最多 3 次；读不出或仍被拒绝时是 `challenge_required`。
+- 网站的防火墙会先返回一个自动重新载入的页面，插件照样带上屏幕尺寸（`security_verify_data`）再请求一次；也可能返回 5 位数字的图片，由 `ZimukuSolver` 在本机用模板比对识别。通过后由 Cookie 记住，每个页面最多应答 3 次；读不出或仍被拒绝时是 `challenge_required`。
 - 下载线路返回网页、JSON 或空内容时换下一条，全部失败时，有网络错误、限流或超时就报告最后一个，否则是 `download_unavailable`；页面结构无法识别是 `parse_error`。
 
-验证情况：离线测试通过；解析器在 2024-09-26 的[存档作品页](https://web.archive.org/web/20240926114428/https://zimuku.org/subs/23709.html)上读出 19 行字幕和两个外部 ID。对现网的搜索、验证码应答和下载还没有验证记录。
+验证情况：离线测试通过；解析器在 2024-09-26 的[存档作品页](https://web.archive.org/web/20240926114428/https://zimuku.org/subs/23709.html)上读出 19 行字幕和两个外部 ID。2026-12-25 在现网验证了自动重新载入的防火墙页面、搜索、翻页链接、作品页和下载（srt、ass）；当天没有遇到数字图片，它的识别只用模拟图片测过。网站当时很慢，TLS 握手要 5–17 秒，偶尔会超时。
 
 ## ASSRT
 
@@ -57,7 +57,7 @@
 | --- | --- |
 | 1、20001 | `authentication_failed` |
 | 101（关键词太短）、20900 | `no_results`；下载时 20900 是 `download_unavailable` |
-| 30900 | `rate_limited`，默认等 60 秒 |
+| 30900 | `rate_limited` |
 | 其他 30000–39999 | `network_error` |
 | 其他 | `parse_error` |
 
@@ -102,7 +102,7 @@
 | 响应 | 状态 |
 | --- | --- |
 | 401，或 403 且内容含 `cannot consume` | `authentication_failed` |
-| 406，带重置时间 | `rate_limited`，等到该时间，最多 15 分钟 |
+| 406，带重置时间 | `rate_limited` |
 | 406，不带重置时间；或没有下载地址 | `download_unavailable` |
 | 429 | `rate_limited` |
 
@@ -168,7 +168,7 @@ class Example(Provider):
 - `langs` 和 `formats` 使用 `models.py` 中的代码，网站徽章文字可用 `names.languages` 转换。
 - `health_steps` 的环节名只能是 `search`、`detail`、`auth`、`download`，且不能消耗下载额度。
 
-如果网站按作品组织字幕，设置 `works=True` 并实现 `discover_works`，它用 `yield` 逐个给出每个查询的作品列表，最好的查询在前；作品页的列表与集数无关时再设置 `whole_work=True`，看下一集就不用重新请求。并尽量实现 `verify_work`：每个将被选定的作品都会调用它来核对年份、类型和 ID，读到的页面应留给 `search_subtitles` 使用；这时 `search_subtitles` 会收到选定的 `work`。如果能用外部 ID 查找，在 `id_namespaces` 中声明 `imdb`、`tmdb` 或 `douban`，`ids` 参数里就是可以放心使用的 ID。作品页上的链接用 `identity.page_ids` 转成带作用域的 ID。
+如果网站按作品组织字幕，设置 `works=True` 并实现 `discover_works`，它用 `yield` 逐页给出搜索结果里的作品，最好的查询在前；作品页的列表与集数无关时再设置 `whole_work=True`，看下一集就不用重新请求。并尽量实现 `verify_work`：每个将被选定的作品都会调用它来核对年份、类型和 ID，读到的页面应留给 `search_subtitles` 使用；这时 `search_subtitles` 会收到选定的 `work`。如果能用外部 ID 查找，在 `id_namespaces` 中声明 `imdb`、`tmdb` 或 `douban`，`ids` 参数里就是可以放心使用的 ID。作品页上的链接用 `identity.page_ids` 转成带作用域的 ID。
 
 ### 2. 注册
 
@@ -194,16 +194,16 @@ PROVIDERS = {cls.name: cls for cls in (Zimuku, Assrt, SubHD, OpenSubtitles, Exam
 </setting>
 ```
 
-- 给 `provider_order_1` 到 `provider_order_4` 各加一个选项 `<option label="30015">example</option>`，再复制一份作为 `provider_order_5`，标签用 `30025`，默认值为 `example`。
+- 给 `first_provider` 加一个选项 `<option label="30015">example</option>`。
 - 需要 Token 时，复制 `assrt_token` 所在的组，把设置 ID 改为 `example_token`，标签和说明用新的编号，例如 `30050`、`30051`、`30052`，组的 `id` 也要唯一，`<heading>` 也要改。
 
-在 `resources/lib/kodi/config.py` 的 `load` 中，把 Token 加入 `secrets` 字典；键名与 `required_settings` 一致：
+在 `resources/lib/kodi/config.py` 的 `load` 中，把 Token 加入 `providers` 字典；键名与 `required_settings` 一致：
 
 ```python
 "example": {"token": text("example_token")},
 ```
 
-启用开关、顺序和请求时限由 `config.py` 按注册表自动读取，不需要其他改动。
+启用开关和顺序由 `config.py` 按注册表自动读取，不需要其他改动。
 
 ### 4. 文本
 

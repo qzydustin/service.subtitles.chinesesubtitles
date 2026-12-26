@@ -1,9 +1,6 @@
 # -*- coding: utf-8 -*-
 """OpenSubtitles (opensubtitles.com REST API), searched by external id first.
 API: https://opensubtitles.stoplight.io/docs/opensubtitles-api/"""
-import calendar
-import re
-import time
 import urllib.parse
 
 from ..http import MAX_FILE_BYTES, filename_from_headers, ok
@@ -68,8 +65,7 @@ def _external_ids(details, source):
     own = {"scope": scope}
     if scope == SCOPE_EPISODE:
         own.update(season=details.get("season_number"), episode=details.get("episode_number"))
-    ids = [make_id(namespace, details.get(f"{prefix}{namespace}_id"), source=source,
-                   confidence=0.9, **fields)
+    ids = [make_id(namespace, details.get(f"{prefix}{namespace}_id"), source=source, **fields)
            for prefix, fields in (("", own), ("parent_", {"scope": SCOPE_SERIES}))
            for namespace in ("imdb", "tmdb")]
     return [eid for eid in ids if eid]
@@ -110,13 +106,8 @@ class OpenSubtitles(Provider):
     def _refused(reply):
         """406 is a used-up download quota, or a file that cannot be had."""
         message = reply.get("message") or "HTTP 406"
-        reset = re.findall(r"\d+", reply.get("reset_time_utc") or "")[:6]
-        if not reset:
-            raise ProviderError(DOWNLOAD_UNAVAILABLE, message)
-        wait = None
-        if len(reset) == 6:
-            wait = max(0, int(calendar.timegm(tuple(map(int, reset))) - time.time()))
-        raise ProviderError(RATE_LIMITED, message, retry_after=wait)
+        raise ProviderError(RATE_LIMITED if reply.get("reset_time_utc") else DOWNLOAD_UNAVAILABLE,
+                            message)
 
     def _login(self):
         """Sign in when the user gave an account; once, since it is rate limited."""

@@ -8,16 +8,12 @@ msgid "Providers"
 msgstr "字幕源"
 
 msgctxt "#30001"
-msgid "Search"
-msgstr "搜索与筛选"
+msgid "Filters"
+msgstr "筛选"
 
 msgctxt "#30002"
-msgid "Download"
-msgstr "下载"
-
-msgctxt "#30003"
-msgid "Network"
-msgstr "网络"
+msgid "Other"
+msgstr "其他"
 
 msgctxt "#30004"
 msgid "Maintenance"
@@ -44,24 +40,8 @@ msgid "OpenSubtitles.com"
 msgstr "OpenSubtitles.com"
 
 msgctxt "#30020"
-msgid "Order in the results"
-msgstr "结果显示顺序"
-
-msgctxt "#30021"
-msgid "First"
-msgstr "第一"
-
-msgctxt "#30022"
-msgid "Second"
-msgstr "第二"
-
-msgctxt "#30023"
-msgid "Third"
-msgstr "第三"
-
-msgctxt "#30024"
-msgid "Fourth"
-msgstr "第四"
+msgid "Shown first"
+msgstr "排在最前的字幕源"
 
 msgctxt "#30030"
 msgid "ASSRT account"
@@ -112,56 +92,12 @@ msgid "Bilingual only"
 msgstr "只要双语字幕"
 
 msgctxt "#30110"
-msgid "Origins"
-msgstr "字幕来源"
-
-msgctxt "#30111"
-msgid "Official"
-msgstr "官方字幕"
-
-msgctxt "#30112"
-msgid "Refined reprint"
-msgstr "转载精修"
-
-msgctxt "#30113"
-msgid "Original translation"
-msgstr "原创翻译"
+msgid "Kinds of subtitles"
+msgstr "字幕类型"
 
 msgctxt "#30114"
-msgid "AI translation"
-msgstr "AI 翻译"
-
-msgctxt "#30115"
-msgid "Machine translation"
-msgstr "机器翻译"
-
-msgctxt "#30120"
-msgid "Formats"
-msgstr "字幕格式"
-
-msgctxt "#30121"
-msgid "ASS"
-msgstr "ASS"
-
-msgctxt "#30122"
-msgid "SRT"
-msgstr "SRT"
-
-msgctxt "#30123"
-msgid "SSA"
-msgstr "SSA"
-
-msgctxt "#30124"
-msgid "SUB"
-msgstr "SUB"
-
-msgctxt "#30125"
-msgid "SUP"
-msgstr "SUP"
-
-msgctxt "#30126"
-msgid "VTT"
-msgstr "VTT"
+msgid "Show AI and machine translations"
+msgstr "显示 AI 翻译和机器翻译"
 
 msgctxt "#30200"
 msgid "Season packs"
@@ -171,65 +107,17 @@ msgctxt "#30201"
 msgid "Save a pack's subtitles for the other episodes too"
 msgstr "同时保存其他集的字幕"
 
-msgctxt "#30202"
-msgid "Overwrite subtitles that already exist"
-msgstr "覆盖已有的字幕文件"
-
-msgctxt "#30203"
-msgid "Shorten names in the file picker"
-msgstr "文件选择列表中精简文件名"
-
 msgctxt "#30210"
 msgid "Phone-assisted download"
 msgstr "手机辅助下载"
-
-msgctxt "#30211"
-msgid "Offer it when an automatic download fails"
-msgstr "自动下载失败时，询问是否改用手机"
-
-msgctxt "#30212"
-msgid "Opens a temporary page on your local network while the dialog is shown. You download the file on your phone and pass it to Kodi there."
-msgstr "仅在对话框显示期间在局域网开启一个临时网页。你在手机上完成验证并下载，再把文件传给 Kodi。"
-
-msgctxt "#30300"
-msgid "Time limits"
-msgstr "时间限制"
-
-msgctxt "#30301"
-msgid "Whole search (seconds)"
-msgstr "整次搜索（秒）"
-
-msgctxt "#30302"
-msgid "Wait for a site (seconds)"
-msgstr "每次等待网站响应（秒）"
 
 msgctxt "#30310"
 msgid "Proxy"
 msgstr "代理"
 
-msgctxt "#30311"
-msgid "Proxy mode"
-msgstr "代理方式"
-
-msgctxt "#30312"
-msgid "Kodi's proxy"
-msgstr "使用 Kodi 的代理设置"
-
-msgctxt "#30313"
-msgid "No proxy"
-msgstr "不使用代理"
-
-msgctxt "#30314"
-msgid "Custom proxy"
-msgstr "自定义代理"
-
 msgctxt "#30315"
-msgid "Proxy address, e.g. http://192.168.1.2:7890"
-msgstr "代理地址，例如 http://192.168.1.2:7890"
-
-msgctxt "#30400"
-msgid "Diagnostics"
-msgstr "诊断"
+msgid "Proxy address (empty: Kodi's proxy)"
+msgstr "代理地址（留空则使用 Kodi 的代理）"
 
 msgctxt "#30401"
 msgid "Check the providers"
@@ -239,17 +127,13 @@ msgctxt "#30402"
 msgid "Checks whether one or all providers work, without spending download quota."
 msgstr "检查一个或全部字幕源是否可用，不消耗下载额度。"
 
-msgctxt "#30410"
-msgid "Cache"
-msgstr "缓存"
-
 msgctxt "#30411"
 msgid "Clear the cache"
 msgstr "清除缓存"
 
 msgctxt "#30412"
-msgid "Forgets remembered works, recent searches and pauses after errors. Saved subtitles stay."
-msgstr "清除记住的作品、最近的搜索结果和暂停访问的记录。已保存的字幕不受影响。"
+msgid "Forgets remembered works, your corrections and recent searches. Saved subtitles stay."
+msgstr "清除记住的作品、你填写的更正和最近的搜索结果。已保存的字幕不受影响。"
 
 msgctxt "#30700"
 msgid "Which one is it?"
@@ -314,6 +198,10 @@ msgstr "属于其他集"
 msgctxt "#30715"
 msgid "Subtitles were found, but your filters hide all of them."
 msgstr "找到了字幕，但都被你的筛选条件隐藏了。"
+
+msgctxt "#30716"
+msgid "Still waiting for %s"
+msgstr "还在等 %s"
 
 msgctxt "#30720"
 msgid "Correct the details"

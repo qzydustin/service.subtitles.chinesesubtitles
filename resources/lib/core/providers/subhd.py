@@ -64,32 +64,27 @@ class SubHD(Provider):
             # with 第N季 the site lists that season alone; not every page is marked so
             marked = [f"{title} {_season_mark(media.season)}"] if media.season else []
             for keyword in (*marked, title):
-                yield self._search(keyword)
+                yield from self._search(keyword)
 
     def _search(self, keyword):
-        """Works of the result rows, best match first as the site orders them.
-        The rows are subtitles, so a page may add no work and the next one may."""
-        works, path = {}, "/search/" + urllib.parse.quote(keyword, safe="")
+        """One list of works per result page, best match first as the site orders
+        them. The rows are subtitles, so a page may add no work and the next one may."""
+        path = "/search/" + urllib.parse.quote(keyword, safe="")
         for number in range(1, min(MAX_PAGES, self._searches_left) + 1):
             self._searches_left -= 1
-            try:
-                soup = BeautifulSoup(ok(self._get(path)).text, "html.parser")
-                if "搜索结果" not in soup.get_text():
-                    raise ProviderError(PARSE_ERROR, "unknown search page")
-            except ProviderError:
-                if works:                # the first pages are still good
-                    break
-                raise
+            soup = BeautifulSoup(ok(self._get(path)).text, "html.parser")
+            if "搜索结果" not in soup.get_text():
+                raise ProviderError(PARSE_ERROR, "unknown search page")
+            works = {}
             # only result rows have posters: the sidebar's rankings are text links
             for poster in soup.select('div.mb-4 a[href^="/d/"] img[alt]'):
                 work_id = poster.find_parent("a")["href"].split("/")[2]
                 works.setdefault(work_id, self._listed(work_id, poster["alt"].strip()))
-            following = next((a["href"] for a in soup.select("ul.pagination a[href]")
-                              if a["href"].endswith(f"/{number + 1}")), None)
-            if not following:
+            yield list(works.values())
+            path = next((a["href"] for a in soup.select("ul.pagination a[href]")
+                         if a["href"].endswith(f"/{number + 1}")), None)
+            if not path:
                 break
-            path = following
-        return list(works.values())
 
     def _listed(self, work_id, title):
         """A row states no type, but only series have seasons."""
@@ -192,7 +187,7 @@ class SubHD(Provider):
         return [("search", self._check_search), ("detail", self._check_detail)]
 
     def _check_search(self):
-        if not self._search("Interstellar"):
+        if not next(self._search("Interstellar")):
             raise ProviderError(PARSE_ERROR, "no rows for a known title")
 
     def _check_detail(self):

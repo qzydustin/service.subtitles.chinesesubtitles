@@ -34,8 +34,22 @@ from . import config, handoff_dialog, media
 from .common import ADDON_ID, TEMP, L, choose, jsonrpc, log, notify, status_text
 
 
+PATIENCE = 4        # seconds of waiting before the user is told for whom
+
+
+class Waiting:
+    """Says once which sites are slow: one that often is can be switched off.
+    A note, as skins hide Kodi's background progress bar while a video plays."""
+    _told = False
+
+    def __call__(self, names, seconds):
+        if seconds >= PATIENCE and not self._told:
+            self._told = True
+            notify(L(30716) % ", ".join(PROVIDERS[name].label for name in names))
+
+
 def make_service(cancelled):
-    return Service(config.load(), config.cache(), log=log, cancelled=cancelled)
+    return Service(config.load(), config.cache(), log=log, cancelled=cancelled, waiting=Waiting())
 
 
 def canceller():
@@ -130,7 +144,8 @@ def packed_files(path):
     root = f"{protocol}://{urllib.parse.quote_plus(path)}"
     folders = [""]
     for folder in folders:      # grows on the way
-        dirs, files = xbmcvfs.listdir(f"{root}/{folder}".rstrip("/"))
+        # without the slash at the end, vfs.libarchive puts the folder before each name
+        dirs, files = xbmcvfs.listdir(f"{root}/{folder}")
         # a name nobody could decode segfaults Kodi when handed back to it
         folders += [f"{folder}{d}/" for d in dirs if archive.safe_name(folder + d)]
         for name in filter(archive.safe_name, (folder + f for f in files)):
@@ -158,7 +173,7 @@ def download(params):
     page_url = result.page_url or params.get("page", "")
     # Not when an archive could be read and holds no subtitle (entries): it is the
     # same from a phone. One that is damaged here may arrive whole there.
-    if page_url and config.flag("phone_download") and not result.entries and result.status in (
+    if page_url and not result.entries and result.status in (
             CHALLENGE_REQUIRED, RATE_LIMITED, AUTH_FAILED, DOWNLOAD_UNAVAILABLE, PARSE_ERROR,
             INVALID_FILE):
         if not xbmcgui.Dialog().yesno(L(30210), L(30707) % (label, explain(result))):
@@ -251,7 +266,7 @@ def pick_file(result, filed=None):
         # variants of one version, or a pack in which nothing fits for certain
         names = sorted(fitting if len(fitting) > 1 else result.files, key=lambda n: doubt(n) != "")
         index = choose(L(30701), [(f"[{doubt(name)}] " if doubt(name) else "") + shown
-                                  for name, shown in zip(names, shown_names(names))])
+                                  for name, shown in zip(names, archive.shorten_names(names))])
         if index is None:
             return ""
         picked = names[index]
@@ -272,10 +287,6 @@ def playing_time():
 
 def preferred_languages():
     return tuple(config.languages()) or LANGS
-
-
-def shown_names(names):
-    return archive.shorten_names(names) if config.flag("short_names") else names
 
 
 def fanout_folder(video_folder):
@@ -312,21 +323,19 @@ def file_names(folder):
 
 def save_others(sources, folder):
     """Copy {target stem: source} into the folder, falling back to Kodi's
-    subtitle folder when it is not writable, and leaving files that are
-    already there alone unless the user allows overwriting."""
+    subtitle folder when it is not writable. Files that are already there
+    are left alone."""
     targets = {stem + os.path.splitext(source)[1].lower(): source
                for stem, source in sources.items()}
     fallback = xbmcvfs.translatePath("special://subtitles")
     for place in dict.fromkeys(f for f in (folder, fallback) if f):
         encode = urllib.parse.quote if place.split("://")[0] in media.WEBDAV else str
         address = {name: place.rstrip("/\\") + "/" + encode(name) for name in targets}
-        allowed = list(targets)
-        if not config.flag("overwrite_subtitles"):
-            # asked again one by one, since a listing that fails looks empty
-            allowed = [name for name in writable(allowed, file_names(place))
-                       if not xbmcvfs.exists(address[name])]
-            if len(allowed) < len(targets):
-                notify(L(30709) % (len(targets) - len(allowed)))
+        # asked again one by one, since a listing that fails looks empty
+        allowed = [name for name in writable(list(targets), file_names(place))
+                   if not xbmcvfs.exists(address[name])]
+        if len(allowed) < len(targets):
+            notify(L(30709) % (len(targets) - len(allowed)))
         if all(copy(targets[name], address[name]) for name in allowed):
             return
 

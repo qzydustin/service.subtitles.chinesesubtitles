@@ -7,6 +7,8 @@ import pytest
 
 pytest.importorskip("xbmc")  # Kodistubs provides the xbmc modules
 
+from kodi import plugin
+
 from .fake_world import Sub, Work, World, rar, srt, zipped
 
 SITES = ["Zimuku", "ASSRT", "SubHD", "OpenSubtitles"]
@@ -56,7 +58,7 @@ def test_an_episode_of_the_library_and_the_next(world):
     rows = world.search()
     assert sites(rows) == SITES and all("S04E13" in row for row in rows)
     assert not world.seen
-    assert world.requests == {"zimuku": 3, "assrt": 2, "subhd": 2, "opensubtitles": 1}
+    assert world.requests == {"zimuku": 2, "assrt": 2, "subhd": 2, "opensubtitles": 1}
     assert world.search() == rows and not world.requests
     breaking_bad(world, 12)
     rows = world.search()
@@ -140,6 +142,14 @@ def test_a_typed_title_is_looked_up_once(world, text, found):
     assert all("S04E12" in row for row in world.search())
 
 
+def test_a_typed_episode_keeps_the_chosen_work(world):
+    breaking_bad(world)
+    rows = world.search()
+    assert all("S04E12" in row for row in world.search("E12")) and world.rows
+    assert not {"zimuku", "subhd"} & set(world.requests)
+    assert world.search() == rows and not world.requests
+
+
 def test_a_file_without_a_title_is_asked_about_and_remembered(world):
     world.web.works = [INTERSTELLAR]
     world.play("Download/1.mkv", 160)
@@ -163,8 +173,15 @@ def test_a_site_that_is_down(world):
     world.web.down = {"zimuku"}
     assert sites(world.search()) == SITES[1:]
     assert world.seen == ["Zimuku: 超时"] and world.requests["zimuku"] == 1
-    assert sites(world.search()) == SITES[1:]
-    assert world.seen == ["Zimuku: 超时"] and not world.requests
+    world.web.down = set()
+    assert sites(world.search()) == SITES and not world.seen
+
+
+def test_the_user_is_told_once_which_site_is_slow(world, monkeypatch):
+    monkeypatch.setattr(plugin, "PATIENCE", 0.3)
+    breaking_bad(world)
+    world.web.slow = {"zimuku": 0.5}
+    assert sites(world.search()) == SITES and world.seen == ["还在等 Zimuku"]
 
 
 def test_a_challenge_leads_to_the_phone(world):

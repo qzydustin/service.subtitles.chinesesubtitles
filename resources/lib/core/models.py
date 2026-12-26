@@ -34,8 +34,6 @@ class ExternalId:
     season: int = None
     episode: int = None
     source: str = ""            # "kodi", "user" or a provider name
-    confidence: float = 0.0
-    evidence: str = ""          # raw text or URL it was read from
 
 
 # ---- what is playing ----
@@ -131,12 +129,11 @@ CANCELLED = "cancelled"
 class ProviderError(Exception):
     """A provider step that ended in a known state other than OK."""
 
-    def __init__(self, status, reason="", page_url="", retry_after=None):
+    def __init__(self, status, reason="", page_url=""):
         super().__init__(f"{status}: {reason}" if reason else status)
         self.status = status
         self.reason = reason            # short, free of secrets; may be shown to the user
         self.page_url = page_url        # where a person can continue (CHALLENGE_REQUIRED)
-        self.retry_after = retry_after  # seconds (RATE_LIMITED)
 
 
 @dataclass

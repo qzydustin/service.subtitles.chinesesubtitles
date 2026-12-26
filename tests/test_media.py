@@ -106,6 +106,19 @@ def test_an_original_title_shows_that_kodi_knows_the_film(play):
     assert (m.media_type, m.titles) == (MOVIE, ["a.2010", "Film"])
 
 
+@pytest.mark.parametrize("path, tag, titles", [
+    ("/tv/Cyberpunk.Edgerunners.S01E01.1080p.mkv", Tag("x", "边缘行者", 1, 1),
+     ["边缘行者", "Cyberpunk Edgerunners"]),
+    ("/m/[老枪].A.Long.Shot.2023.2160p.mkv", Tag("老枪", original="老枪"), ["老枪", "A Long Shot"]),
+    # Kodi knows better, or the name is none of a release
+    ("/m/Dune.Part.One.2021.mkv", Tag("沙丘", original="Dune"), ["沙丘", "Dune"]),
+    ("/m/movie.mkv", Tag("沙丘"), ["沙丘"]), ("/m/VTS_01_1.VOB", Tag("沙丘"), ["沙丘"]),
+    ("/tv/01 - Pilot.mkv", Tag("x", "老友记", 1, 1), ["老友记"]),
+    ("/tv/三国演义.E01.1994.mkv", Tag("x", "西游记", 1, 1), ["西游记"])])
+def test_the_file_name_supplies_a_latin_title(play, path, tag, titles):
+    assert play(path, tag).titles == titles
+
+
 def test_season_zero_without_an_episode_is_no_season(play):
     assert play("/tv/x.mkv", Tag("x", "Show", 0, -1)).season is None
 

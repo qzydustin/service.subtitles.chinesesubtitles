@@ -11,13 +11,12 @@ import zlib
 import pytest
 
 from core import cache as cache_module
-from core.cache import (DOWNLOAD, SCHEMA_VERSION, SEARCH, WORK_TTL, Cache, media_key,
-                        search_key)
+from core.cache import SCHEMA_VERSION, WORK_TTL, Cache, media_key, search_key
 from core.models import (MOVIE, SCOPE_SEASON, TV, ExternalId, MediaContext, SubtitleCandidate,
                          WorkCandidate)
 
 LIB = os.path.join(os.path.dirname(__file__), "..", "resources", "lib")
-DOUBAN = ExternalId("douban", "10586239", SCOPE_SEASON, season=4, source="subhd", confidence=0.9)
+DOUBAN = ExternalId("douban", "10586239", SCOPE_SEASON, season=4, source="subhd")
 AUTO = WorkCandidate("subhd", "auto", title="绝命毒师 第四季", season=4, external_ids=[DOUBAN])
 CHOSEN = WorkCandidate("subhd", "chosen", title="绝命毒师")
 SUB = SubtitleCandidate("subhd", "s1", "Breaking.Bad.S04E01", download_ref="s1",
@@ -119,7 +118,7 @@ def test_a_correction_is_kept_per_item(cache):
     assert cache.get_correction("other") is None
 
 
-# ---- searches and cooldowns ----
+# ---- searches ----
 
 def test_search_round_trip_and_expiry(cache, clock):
     cache.put_search("q", [SUB], ttl=60)
@@ -146,27 +145,16 @@ def test_page_url_keeps_its_query(cache):
     assert cache.get_search("q") == [page]
 
 
-def test_cooldown_outlives_the_instance(cache, clock):
-    assert cache.cooldown("assrt", SEARCH) == 0
-    cache.set_cooldown("assrt", SEARCH, 60)
-    clock.time += 20
-    assert Cache(cache.path, now=clock).cooldown("assrt", SEARCH) == 40
-    assert cache.cooldown("assrt", DOWNLOAD) == cache.cooldown("subhd", SEARCH) == 0
-    clock.time += 50
-    assert cache.cooldown("assrt", SEARCH) == 0
-
-
 def test_clearing(cache):
     def fill():
         cache.put_work("k", "subhd", CHOSEN, confirmed=True)
         cache.put_correction("k", {"title": "x"})
         cache.put_search("q", [SUB])
-        cache.set_cooldown("subhd", SEARCH, 60)
 
     fill()
     cache.clear()
     assert cache.get_search("q") is None
-    assert cache.get_work("k", "subhd") is None and cache.cooldown("subhd", SEARCH) == 0
+    assert cache.get_work("k", "subhd") is None
     assert cache.get_correction("k") is None
 
 
@@ -264,18 +252,16 @@ def test_other_version_is_replaced(cache):
     conn = sqlite3.connect(cache.path)
     tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE sql NOTNULL")}
     conn.close()
-    assert tables == {"works", "corrections", "searches", "cooldowns"}
+    assert tables == {"works", "corrections", "searches"}
 
 
 def assert_behaves_as_empty(cache, logged):
     cache.put_work("k", "subhd", AUTO, confirmed=True)
     cache.put_search("q", [SUB])
-    cache.set_cooldown("subhd", SEARCH, 60)
     cache.clear()
     assert cache.get_work("k", "subhd") is None
     assert cache.get_search("q") is None
-    assert cache.cooldown("subhd", SEARCH) == 0
-    assert len(logged) == 7
+    assert len(logged) == 5
     assert all(m.startswith("cache: not available") and "\n" not in m for m in logged)
     assert not any(os.path.dirname(cache.path) in m for m in logged)
 
@@ -305,4 +291,4 @@ def test_stored_models_match_the_schema_version():
     """When this fails, raise SCHEMA_VERSION (old rows no longer load) and update the checksum."""
     names = [[f.name for f in dataclasses.fields(m)]
              for m in (WorkCandidate, SubtitleCandidate, ExternalId)]
-    assert (SCHEMA_VERSION, zlib.crc32(repr(names).encode())) == (3, 2009435934)
+    assert (SCHEMA_VERSION, zlib.crc32(repr(names).encode())) == (5, 1705731990)

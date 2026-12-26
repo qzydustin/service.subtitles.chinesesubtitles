@@ -13,10 +13,10 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 
 from . import archive, identity, matching
-from .cache import DOWNLOAD, SEARCH, SILENCE, search_key
+from .cache import search_key
 from .http import Budget
 from .models import (DISABLED, NETWORK_ERROR, NO_RESULTS, NOT_CONFIGURED, OK, PARSE_ERROR,
-                     RATE_LIMITED, TIMEOUT, UNDECIDED, DownloadResult, HealthStep, ProviderError,
+                     TIMEOUT, UNDECIDED, DownloadResult, HealthStep, ProviderError,
                      ProviderResult, noop_log)
 from .names import one, parse
 from .providers.registry import PROVIDERS
@@ -26,9 +26,6 @@ LIST_TIME = 8               # seconds a provider gets at least for what follows 
 DOWNLOAD_TIME = 60
 HEALTH_TIME = 40            # a few steps, each of which may run into the HTTP timeout
 POLL = 0.2                  # seconds between two looks at the user's cancelling
-DEFAULT_COOLDOWN = 60       # after a rate limit that states no waiting time
-SILENCE_COOLDOWN = 300      # a site that did not answer while others did
-MAX_DOWNLOAD_COOLDOWN = 900  # a daily quota may end sooner: the user can sign in
 
 
 def _told(media):
@@ -65,8 +62,8 @@ class Runner:
     its thread ends by itself at its next request or read.
     """
 
-    def __init__(self, cancelled, log):
-        self._cancelled, self._log = cancelled, log
+    def __init__(self, cancelled, log, waiting):
+        self._cancelled, self._log, self._waiting = cancelled, log, waiting
         self._stop = threading.Event()      # shared by every budget
         self._pool = ThreadPoolExecutor(max_workers=len(PROVIDERS))
         self._running = {}                  # future -> (name, budget, start)
@@ -87,7 +84,9 @@ class Runner:
     def finished(self):
         """Yield (name, what the call returned, or a ProviderError) as calls
         end. More calls may be started meanwhile."""
+        begin = time.monotonic()
         while self._running:
+            self._waiting([name for name, *_ in self._running.values()], time.monotonic() - begin)
             wait(self._running, timeout=POLL, return_when=FIRST_COMPLETED)
             if self._cancelled():
                 self._stop.set()
@@ -108,10 +107,14 @@ class Runner:
 
 
 class Service:
-    """`cache` is a cache.Cache; `cancelled` a callable polled while waiting."""
+    """`cache` is a cache.Cache; `cancelled` a callable polled while waiting.
+    `waiting(names, seconds)` is told as often which providers are still
+    waited for, and for how long by now."""
 
-    def __init__(self, config, cache, log=noop_log, cancelled=lambda: False):
-        self.config, self.cache, self.log, self.cancelled = config, cache, log, cancelled
+    def __init__(self, config, cache, log=noop_log, cancelled=lambda: False,
+                 waiting=lambda names, seconds: None):
+        self.config, self.cache, self.log = config, cache, log
+        self.cancelled, self.waiting = cancelled, waiting
 
     def settings(self, name):
         return self.config.providers.get(name, {})
@@ -124,12 +127,7 @@ class Service:
                                proxy=self.config.proxy)
 
     def runner(self):
-        return Runner(self.cancelled, self.log)
-
-    def check_cooldown(self, name, kind):
-        seconds = self.cache.cooldown(name, kind)
-        if seconds > 0:
-            raise ProviderError(RATE_LIMITED, f"{int(seconds)}s", retry_after=seconds)
+        return Runner(self.cancelled, self.log, self.waiting)
 
     # ---- search ----
 
@@ -159,19 +157,12 @@ class Service:
 
     def download(self, name, ref, dest, backend=None):
         """Fetch and unpack one subtitle into dest: DownloadResult."""
-        def fetch():
-            self.check_cooldown(name, DOWNLOAD)
-            return self.provider(name, budget).download(ref)
-
         with self.runner() as runner:
             budget = runner.budget(DOWNLOAD_TIME)
-            runner.start(name, budget, fetch)
+            runner.start(name, budget, self.provider(name, budget).download, ref)
             (_, outcome), = runner.finished()
         if not isinstance(outcome, ProviderError):
             return archive.unpack(outcome, dest, backend)
-        if outcome.status == RATE_LIMITED:
-            self.cache.set_cooldown(name, DOWNLOAD, min(outcome.retry_after or DEFAULT_COOLDOWN,
-                                                        MAX_DOWNLOAD_COOLDOWN))
         return DownloadResult(outcome.status, outcome.reason, page_url=outcome.page_url)
 
     # ---- health ----
@@ -223,7 +214,6 @@ class _Search:
         self._work_off()
         if self._ask(choose):
             self._work_off()
-        self._remember_silence()
         results = [self.results[name] for name in self.config.enabled]
         subtitles = matching.rank_subtitles(self.media, [s for r in results for s in r.subtitles],
                                             self.config.prefs, self.config.enabled, self.log)
@@ -266,8 +256,6 @@ class _Search:
         if isinstance(outcome, ProviderError):
             self.log(f"{name}: {outcome}")
             result = ProviderResult(name, outcome.status)
-            if outcome.status == RATE_LIMITED:
-                self.cache.set_cooldown(name, SEARCH, outcome.retry_after or DEFAULT_COOLDOWN)
         else:
             self.log(f"{name}: {result.status}, {len(result.subtitles)} subtitles, "
                      f"{len(result.choices)} choices")
@@ -307,19 +295,20 @@ class _Search:
     def _new_title(self, result):
         """The title for release names, "" when the result was found with it."""
         title = self.media.original_title
-        return "" if title in result.used_titles else title
+        return "" if matching.keys([title]) & matching.keys(result.used_titles) else title
 
     def _repeat_helps(self, result):
         """A second search pays off when the first came to nothing, or went
-        by text only, and another source has an id it can look up; or when a
-        text search found nothing and a Latin title is known by now."""
+        by text only, and another source has an id it can look up; or when it
+        found nothing and a Latin title is known by now, since sites differ in
+        how they translate titles."""
         caps = PROVIDERS[result.provider].capabilities
         nothing = result.status in (NO_RESULTS, UNDECIDED) and not result.work
         by_text = result.status == OK and not caps.works and not result.used_ids
         fresh = any(i.namespace in caps.id_namespaces and i.source != result.provider
                     and (i.namespace, i.value) not in result.used_ids for i in self.ids)
         return (fresh and (by_text or nothing)) or (
-            nothing and not caps.works and bool(self._new_title(result)))
+            nothing and bool(self._new_title(result)))
 
     def _ask(self, choose):
         """Let the user settle what is still open; whether that was done. A site
@@ -360,7 +349,8 @@ class _Search:
         ids = [i for found in (*works, *vouched) for i in found.external_ids]
         titles = [t for w in works for t in (w.title, *w.aliases)]
         original = media.original_title
-        if not any(map(matching.is_latin, media.titles)):   # learn what release names use
+        # learn what release names use; a file's name only has it as an alias
+        if not any(map(matching.is_latin, (media.title, original))):
             original = next((name for title in titles for name in parse(title).titles
                              if matching.is_latin(name)), original)
         aliases = filter(None, (*media.aliases, media.original_title, *titles))
@@ -368,29 +358,13 @@ class _Search:
                              external_ids=list(dict.fromkeys((*media.external_ids, *ids))))
         self.ids = identity.shareable(self.media.external_ids, self.media)
 
-    def _remember_silence(self):
-        """Spare the next searches the wait for a site that is down. When
-        nobody answered, the fault is more likely in our own network."""
-        if any(p.http.answered for p in self.providers.values()):
-            for name, provider in self.providers.items():
-                # None: it was not asked, so there is nothing new to remember
-                if self.results[name].status == TIMEOUT and provider.http.answered is False:
-                    self.cache.set_cooldown(name, SILENCE, SILENCE_COOLDOWN)
-
     # ---- one provider's steps, on its thread ----
-
-    def _check_cooldowns(self, name):
-        self.service.check_cooldown(name, SEARCH)
-        if self.cache.cooldown(name, SILENCE) > 0:
-            raise ProviderError(TIMEOUT, "it did not answer a few minutes ago")
-
     # Each fills in the result. The site is asked with `news` and `ids`, and
     # what it answers is judged by all that is known of the media.
 
     def _find(self, provider, result, media, news, ids):
         """UNDECIDED with the work, whose list is still to come, or with the
         choices; NO_RESULTS without either."""
-        self._check_cooldowns(provider.name)
         result.work, result.choices = find_work(provider, media,
                                                 provider.discover_works(news, ids))
         result.status = UNDECIDED if result.choices else NO_RESULTS
@@ -406,7 +380,6 @@ class _Search:
             key = search_key(name, settings, sorted(result.used_ids), self.asked)
         subtitles = self.cache.get_search(key)
         if not subtitles:
-            self._check_cooldowns(name)
             subtitles = provider.search_subtitles(news, work, ids)
             if not work:
                 subtitles = [s for s in subtitles if matching.belongs(media, s)]
@@ -422,7 +395,7 @@ class _Search:
 
 def find_work(provider, media, queries):
     """(work or None, plausible works). `queries` gives one list of works per
-    query; the next one is only made while no work is likely. A listing may
+    request; the next one is only made while no work is likely. A listing may
     leave out year, type and ids, so no work is taken before its own page has
     been read; a few more pages are read when it is not clear which one it is."""
     work, choices = None, []
@@ -437,7 +410,7 @@ def find_work(provider, media, queries):
         except ProviderError as e:
             if not choices:
                 raise
-            provider.log(f"a later query failed: {e}")  # what the earlier ones found is still good
+            provider.log(f"a later search page failed: {e}")  # what the earlier ones found is still good
             break
         for listing in works:
             listed.setdefault(listing.provider_work_id, listing)

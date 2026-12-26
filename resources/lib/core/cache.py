@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """What outlives one search: what the user said is playing, which work that is
-on each site, recent lists of subtitles, and which site to leave alone.
+on each site, and recent lists of subtitles.
 
 Several Kodi plugin processes and threads use the file at once, so every
 operation has its own short-lived connection and transaction. Losing the
@@ -22,19 +22,15 @@ from dataclasses import asdict
 from .models import MOVIE, noop_log, subtitle_from_dict, work_from_dict
 
 # Raise it when a table, WorkCandidate, SubtitleCandidate or ExternalId changes.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 SCHEMA = (
     "CREATE TABLE works (item_key TEXT, provider TEXT, work TEXT, confirmed INTEGER, saved REAL,"
     " PRIMARY KEY (item_key, provider))",
     "CREATE TABLE corrections (item_key TEXT PRIMARY KEY, correction TEXT)",
     "CREATE TABLE searches (key TEXT PRIMARY KEY, subtitles TEXT, expires REAL)",
-    "CREATE TABLE cooldowns (provider TEXT, kind TEXT, until REAL, PRIMARY KEY (provider, kind))",
 )
 WORK_TTL = 30 * 24 * 3600   # of a mapping nobody confirmed
 BUSY_SECONDS = 3            # wait for another process's write
-# Why a provider is left alone: a rate limit on searches or on downloads,
-# which are counted apart, or no answer at all
-SEARCH, DOWNLOAD, SILENCE = "search", "download", "silence"
 
 
 def media_key(media):
@@ -116,24 +112,12 @@ class Cache:
                   ("INSERT OR REPLACE INTO searches VALUES (?, ?, ?)",
                    (key, json.dumps([asdict(s) for s in subtitles]), now + ttl)))
 
-    # ---- cooldowns ----
-
-    def cooldown(self, provider, kind):
-        """Seconds until the provider may be asked again, 0 when it may now."""
-        rows = self._run(("SELECT until FROM cooldowns WHERE provider = ? AND kind = ?",
-                          (provider, kind)))
-        return max(0, rows[0][0] - self.now()) if rows else 0
-
-    def set_cooldown(self, provider, kind, seconds):
-        self._run(("INSERT OR REPLACE INTO cooldowns VALUES (?, ?, ?)",
-                   (provider, kind, self.now() + seconds)))
-
     # ---- clearing ----
 
     def clear(self):
         """Empty everything, what the user said included."""
         self._run(*((f"DELETE FROM {table}", ())
-                    for table in ("works", "corrections", "searches", "cooldowns")))
+                    for table in ("works", "corrections", "searches")))
 
     # ---- database ----
 

@@ -57,7 +57,7 @@ def results(*titles, following=None):
 
 
 def found(site, media, ids=()):
-    """The titles that each query found."""
+    """The titles on each result page."""
     return [[w.title for w in works] for works in site.discover_works(media, ids)]
 
 
@@ -66,9 +66,10 @@ def test_search_collects_works_from_rows_only():
     base = "/search/Breaking%20Bad"
     site = provider({S4: EMPTY, base: fixture("search_tv.html"),
                      base + "/2": results("A", following=base + "/3"), base + "/3": results("A")})
-    nothing, works = site.discover_works(EPISODE, [])
+    nothing, works, *more = site.discover_works(EPISODE, [])
     assert nothing == [] and [w.provider_work_id for w in works] == \
-        ["25779043", "3586996", "2373195", "30372377", "4927382", "100"]  # not a sidebar link
+        ["25779043", "3586996", "2373195", "30372377", "4927382"]  # not a sidebar link
+    assert [[w.provider_work_id for w in page] for page in more] == [["100"], ["100"]]
     assert site.http.calls == [S4, base, base + "/2", base + "/3"]
     season4 = works[4]
     assert (season4.title, season4.season, season4.media_type) == \
@@ -84,16 +85,16 @@ def test_three_pages_of_a_query_and_six_of_a_search():
              for title in "ab" for number, page in enumerate(("", "/2", "/3", "/4"), 2)}
     site = provider(pages)
     media = MediaContext(title="a", original_title="b", aliases=["c"])
-    assert found(site, media) == [["a"], ["b"]]     # and two titles at most
+    assert found(site, media) == [["a"]] * 3 + [["b"]] * 3    # and two titles at most
     assert site.http.calls == ["/search/a", "/search/a/2", "/search/a/3",
                                "/search/b", "/search/b/2", "/search/b/3"]
-    assert found(site, media) == [[], []] and len(site.http.calls) == 6
+    assert found(site, media) == [] and len(site.http.calls) == 6
 
 
 def test_the_season_is_asked_for_first():
     site = provider({S4: results("绝命毒师 第四季 Breaking Bad")})
     assert next(site.discover_works(EPISODE, []))[0].season == 4
-    assert site.http.calls == [S4]      # the next query waits until it is asked for
+    assert site.http.calls == [S4]      # the next page waits until it is asked for
 
 
 @pytest.mark.parametrize("number, mark", [
@@ -121,9 +122,12 @@ def test_a_page_without_a_season_mark_states_none():
 
 
 @pytest.mark.parametrize("second", [(503, ""), "<p>maintenance</p>"])
-def test_a_failing_later_page_keeps_the_first(second):
+def test_a_failing_later_page_comes_after_the_first(second):
     pages = {"/search/a": results("A", following="/search/a/2"), "/search/a/2": second}
-    assert found(provider(pages), MediaContext(title="a")) == [["A"]]
+    pages = provider(pages).discover_works(MediaContext(title="a"), [])
+    assert [w.title for w in next(pages)] == ["A"]
+    with pytest.raises(ProviderError):
+        next(pages)     # find_work goes on with what it has
 
 
 def test_unknown_search_page_is_a_parse_error():
@@ -142,7 +146,7 @@ def test_cloudflare_points_at_the_page_it_guards():
 
 def test_season_page_by_douban_id_costs_one_request():
     site = provider({"/d/4927382": fixture("work_tv.html")})
-    douban = ExternalId("douban", "4927382", SCOPE_SEASON, season=4, confidence=0.9)
+    douban = ExternalId("douban", "4927382", SCOPE_SEASON, season=4)
     work, = next(site.discover_works(EPISODE, [douban]))
     work = site.verify_work(work)
     subs = site.search_subtitles(EPISODE, work, [douban])

@@ -15,7 +15,6 @@ import xbmcvfs
 
 from core import archive
 from core.cache import Cache
-from core.http import NO_PROXY
 from core.models import (AUTH_FAILED, CANCELLED, CHALLENGE_REQUIRED, INVALID_FILE, MOVIE,
                          NETWORK_ERROR, OK, PARSE_ERROR, RATE_LIMITED, TV, DownloadedFile,
                          DownloadResult, MediaContext, ProviderResult, SubtitleCandidate,
@@ -196,24 +195,21 @@ def test_defaults(settings):
     c = config.load()
     assert c.enabled == ["zimuku", "assrt", "subhd", "opensubtitles"]
     assert c.prefs["langs"] == ["chs", "cht", "yue", "eng"] and not c.prefs["bilingual_only"]
-    assert c.prefs["origins"] == ["official", "reprint", "original"]
-    assert (c.search_time, c.providers["zimuku"]["timeout"]) == (25, 10)
+    assert c.prefs["human_only"] and c.proxy == ""
 
 
-def test_proxy_modes_leave_the_environment_alone(settings, monkeypatch):
+def test_the_proxy_leaves_the_environment_alone(settings, monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://kodi:1")
     before = dict(os.environ)
     settings["proxy_url"] = "http://u:p@h:1"
-    for mode, expected in (("0", ""), ("1", NO_PROXY), ("2", "http://u:p@h:1")):
-        settings["proxy_mode"] = mode
-        assert config.load().proxy == expected
+    assert config.load().proxy == "http://u:p@h:1"
     assert dict(os.environ) == before
 
 
-def test_order_survives_duplicates(settings):
-    settings.update(provider_order_1="subhd", provider_order_2="subhd", zimuku_enabled="false")
-    assert config.provider_order() == ["subhd", "opensubtitles", "zimuku", "assrt"]
-    assert config.load().enabled == ["subhd", "opensubtitles", "assrt"]
+def test_the_preferred_provider_comes_first(settings):
+    settings.update(first_provider="subhd", zimuku_enabled="false")
+    assert config.provider_order() == ["subhd", "zimuku", "assrt", "opensubtitles"]
+    assert config.load().enabled == ["subhd", "assrt", "opensubtitles"]
 
 
 def test_migration_runs_once(settings):
@@ -599,9 +595,6 @@ def test_pack_is_distributed_without_overwriting(monkeypatch, folder, play, sett
     assert plugin.pick_file(result) == result.paths[0]
     assert (tv / "Show.S01E02.srt").read_text() == "Show.S01E02.srt"
     assert (tv / "Show.S01E03.srt").read_text() == "mine" and d.notes == ["kept 1"]
-    settings["overwrite_subtitles"] = "true"
-    plugin.pick_file(result)
-    assert (tv / "Show.S01E03.srt").read_text() == "Show.S01E03.srt"
 
 
 def test_a_failed_listing_overwrites_nothing(monkeypatch, folder, play, settings):
@@ -669,13 +662,12 @@ def test_the_version_that_fits_comes_first(monkeypatch, folder, play, settings, 
 def test_the_episode_of_another_length_shows_the_whole_pack(monkeypatch, folder, play, settings,
                                                             pick, loaded):
     tv = season(folder, play, 1, 2)
-    settings["short_names"] = "false"
     names = ["Show.S01E01.srt", "Show.S01E02.srt", "Show.S01E01-E02.srt"]
     result = pack(folder, *names)
     (folder / "0.srt").write_text(cues(3000))
     d = Dialogs(monkeypatch, pick=pick)
     assert os.path.basename(plugin.pick_file(result)) == loaded
-    assert d.lists == [[names[2], "[0:50:00 of 1:40:00] " + names[0], "[30714] " + names[1]]]
+    assert d.lists == [["S01E01-E02.srt", "[0:50:00 of 1:40:00] S01E01.srt", "[30714] S01E02.srt"]]
     # the others are only saved along with the file that belongs to the video
     assert (tv / "Show.S01E02.srt").exists() == (pick == 1)
 
@@ -784,11 +776,8 @@ def test_download_failures(monkeypatch, folder, settings):
         outcome[:] = [DownloadResult(status, "why")]
         assert plugin.download(PARAMS) == ""
         assert offered.pop() == ("t", "https://subhd.tv/a/1")
-    d = Dialogs(monkeypatch)
+    Dialogs(monkeypatch)
     assert plugin.download(PARAMS) == "" and not offered      # the user said no
-    settings["phone_download"] = "false"
-    d = Dialogs(monkeypatch, yes=True)
-    assert plugin.download(PARAMS) == "" and not offered and d.notes
 
 
 # ---- rar and 7z ----
@@ -828,8 +817,9 @@ def test_packed_files(packed, name, protocol):
     tree, contents, opened = packed
     root = f"{protocol}://" + plugin.urllib.parse.quote_plus("/t/" + name)
     # what nobody could decode is never handed back to Kodi: tree would raise
-    tree[root] = (["Subs", "\udcd6"], ["font.ttf", "\udcd6.srt"])
-    tree[root + "/Subs"] = ([], ["ep01.SRT", "more.zip"])
+    tree[root + "/"] = (["Subs", "\udcd6"], ["font.ttf", "\udcd6.srt"])
+    tree[root + "/Subs/"] = (["更多"], ["ep01.SRT", "more.zip"])
+    tree[root + "/Subs/更多/"] = ([], [])
     contents[root + "/Subs/ep01.SRT"], contents[root + "/Subs/more.zip"] = b"text", b"PK"
     files = plugin.packed_files("/t/" + name)
     assert [(n, bytes(stream.read(1 << 26)[:3])) for n, stream in files] == [
@@ -840,7 +830,7 @@ def test_packed_files(packed, name, protocol):
 def test_a_rar_is_unpacked_through_kodi(monkeypatch, packed, tmp_path):
     _, contents, _ = packed
     monkeypatch.setattr(xbmcvfs, "listdir", lambda url: contents.update(
-        {url + "/a.srt": SRT}) or ([], ["a.srt"]))
+        {url + "a.srt": SRT}) or ([], ["a.srt"]))
     result = archive.unpack(DownloadedFile("p.rar", b"Rar!\x1a\x07\x01\0"), str(tmp_path),
                             plugin.packed_files)
     assert result.files == ["a.srt"]

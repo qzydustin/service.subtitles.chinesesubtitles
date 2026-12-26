@@ -3,7 +3,6 @@
 official OpenAPI example (episode), 2026-12-24."""
 import json
 import os
-import time
 
 import pytest
 
@@ -205,36 +204,23 @@ def test_one_candidate_per_file():
 
 # ---- failures ----
 
-@pytest.mark.parametrize("reply, status, retry", [
-    ((401, {}, {"errors": ["No API KEY in request"], "status": 401}), AUTH_FAILED, None),
-    ((403, {}, {"message": "You cannot consume this service"}), AUTH_FAILED, None),
-    ((403, {}, b"<html>"), NETWORK_ERROR, None),
-    ((429, {"Retry-After": "7"}, b""), RATE_LIMITED, 7),
-    ((503, {}, b""), NETWORK_ERROR, None),
-    ((200, {}, b"<html>"), PARSE_ERROR, None)])
-def test_failures(reply, status, retry):
+@pytest.mark.parametrize("reply, status", [
+    ((401, {}, {"errors": ["No API KEY in request"], "status": 401}), AUTH_FAILED),
+    ((403, {}, {"message": "You cannot consume this service"}), AUTH_FAILED),
+    ((403, {}, b"<html>"), NETWORK_ERROR),
+    ((429, {"Retry-After": "7"}, b""), RATE_LIMITED),
+    ((503, {}, b""), NETWORK_ERROR),
+    ((200, {}, b"<html>"), PARSE_ERROR)])
+def test_failures(reply, status):
     e = failure(lambda: provider(reply).search_subtitles(MOVIE_MEDIA, None, []))
-    assert (e.status, e.retry_after) == (status, retry)
+    assert e.status == status
 
 
-def test_used_up_quota_tells_when_it_resets():
-    reset = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 3600))
+def test_a_used_up_quota_is_a_rate_limit():
     message = "You have downloaded your allowed 20 subtitles for 24h."
-    e = failure(lambda: provider((406, {}, {"message": message, "reset_time_utc": reset}))
-                .download("123"))
-    assert (e.status, e.reason) == (RATE_LIMITED, message) and 3590 <= e.retry_after <= 3600
-
-
-def test_a_reset_time_in_the_past_means_no_wait():
-    e = failure(lambda: provider((406, {}, {"message": "quota", "reset_time_utc":
-                                            "2022-04-08T13:03:15.000Z"})).download("123"))
-    assert (e.status, e.retry_after) == (RATE_LIMITED, 0)
-
-
-def test_an_incomplete_reset_time_is_still_a_quota():
-    e = failure(lambda: provider((406, {}, {"message": "quota", "reset_time_utc": "2026-12-26"}))
-                .download("123"))
-    assert (e.status, e.retry_after) == (RATE_LIMITED, None)
+    e = failure(lambda: provider((406, {}, {
+        "message": message, "reset_time_utc": "2026-12-26T00:00:00.000Z"})).download("123"))
+    assert (e.status, e.reason) == (RATE_LIMITED, message)
 
 
 def test_refused_file():
