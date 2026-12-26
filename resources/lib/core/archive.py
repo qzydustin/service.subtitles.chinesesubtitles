@@ -1,70 +1,285 @@
 # -*- coding: utf-8 -*-
-"""Subtitle archive handling: zip natively (with GBK name recovery), others via backend."""
+"""Turning downloaded bytes into subtitle files.
+
+Everything a site or a phone sends is untrusted: content decides what a file
+is, sizes are measured while reading, and files are written under numbers in
+the caller's folder, so no packed name ever becomes a path.
+"""
+import importlib
+import io
 import os
+import re
+import stat
+import tarfile
 import zipfile
 
 from ._gbk_codec import fix_zip_filename
-from .models import DownloadResult
+from .models import INVALID_FILE, DownloadResult
 
+MAX_ENTRIES = 1000                      # over all levels
+MAX_FILE_BYTES = 64 * 1024 * 1024       # a Blu-ray .sup is tens of megabytes
+MAX_TOTAL_BYTES = 256 * 1024 * 1024     # everything read, not only what is kept
+MAX_RATIO = 200                         # text shrinks 5 to 50 times
+MIN_ALLOWANCE = 4 * 1024 * 1024         # the ratio says nothing about tiny archives
+MAX_ARCHIVES = 2                        # the download itself and one level inside it
+
+HEAD_BYTES = 8192                       # enough to tell what a file is
 SUBTITLE_EXTS = (".srt", ".sub", ".smi", ".ssa", ".ass", ".sup", ".vtt")
-# vobsub index files ride along with their .sub (extracted but never
-# returned as pickable subtitles)
-SUBTITLE_SIDECAR_EXTS = (".idx",)
-ARCHIVE_EXTS = (".zip", ".7z", ".tar", ".bz2", ".rar", ".gz", ".xz", ".iso", ".tgz", ".tbz2", ".cbr")
+
+# ---- what a file is ----
+
+_ARCHIVE_MAGIC = ((b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"PK\x07\x08", "zip"),
+                  (b"Rar!\x1a\x07", "rar"), (b"7z\xbc\xaf\x27\x1c", "7z"),
+                  (b"\x1f\x8b\x08", "gzip"), (b"BZh", "bzip2"), (b"\xfd7zXZ\x00", "xz"))
+_ARCHIVES = {kind for _, kind in _ARCHIVE_MAGIC} | {"tar"}
+_STREAMS = {"gzip": "gzip", "bzip2": "bz2", "xz": "lzma"}   # kind -> module with open()
+# the extensions a kind may carry; the first one replaces a wrong one
+_EXTS = {"srt": (".srt",), "ass": (".ass", ".ssa"), "vtt": (".vtt",), "smi": (".smi",),
+         "sup": (".sup",), "microdvd": (".sub",), "vobsub": (".sub",), "idx": (".idx",)}
+# first match wins: a page or a JSON reply may quote subtitle lines
+_TEXT_KINDS = tuple((kind, re.compile(pattern, re.I | re.M)) for kind, pattern in (
+    ("smi", r"\A\s*(?:<!--[\s\S]*?-->\s*)?<sami\b"),
+    ("page", r"\A\s*(?:<[!?a-z]|\{\s*[\"}]|\[\s*[{\"\]])"),
+    ("vtt", r"\A\s*WEBVTT"),
+    ("ass", r"^[ \t]*\[(?:Script Info|V4\+? Styles|Events)\]"),
+    ("idx", r"\A\s*# VobSub index file"),
+    ("microdvd", r"\A\s*(?:\{\d+\}\{\d*\}|\[\d+\]\[\d*\])"),
+    ("srt", r"\d:\d{1,2}:\d{1,2}[,.:]\d{1,3}[ \t]*-->[ \t]*\d"),
+))
 
 
-def _unzip(path):
-    """(name, path) of every zip entry in archive order. Names recover GBK
-    mojibake; subtitles and sidecars are extracted beside the archive in
-    the zip's own layout, anything else gets no path."""
-    target = path + "_extracted"
-    with zipfile.ZipFile(path) as zf:
+def _text(head):
+    """Head of a text file. GBK, Big5 and UTF-8 all keep the ASCII skeleton
+    of a subtitle readable as latin-1, which also works on Kodi platforms
+    whose Python has no CJK codecs."""
+    if head[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return head.decode("utf-16", "replace")
+    if head[1:2] == b"\0":
+        return head.decode("utf-16-le", "replace")
+    if head[:1] == b"\0":
+        return head.decode("utf-16-be", "replace")
+    return (head[3:] if head[:3] == b"\xef\xbb\xbf" else head).decode("latin-1")
+
+
+def _sniff(head):
+    """Kind of a file by its first bytes, None when it is nothing we use."""
+    for magic, kind in _ARCHIVE_MAGIC:
+        if head.startswith(magic):
+            return kind
+    if head[257:262] == b"ustar":
+        return "tar"
+    if head[:2] == b"PG" and head[10:11] in (b"\x14", b"\x15", b"\x16", b"\x17", b"\x80"):
+        return "sup"
+    if head.startswith(b"\0\0\x01\xba"):
+        return "vobsub"
+    text = _text(head)
+    return next((kind for kind, regex in _TEXT_KINDS if regex.search(text)), None)
+
+
+# ---- unpacking ----
+
+class _LimitExceeded(Exception):
+    """The archive is a bomb, or as good as one."""
+
+
+class _Damaged(Exception):
+    """An archive that cannot be read, with the reason to show."""
+
+
+def safe_name(raw):
+    """A packed name as a plain relative path, or None when it must be
+    ignored: it points outside, is macOS noise, or holds bytes nobody could
+    decode (lone surrogates, which segfault Kodi when handed to xbmcvfs)."""
+    parts = [p for p in raw.replace("\\", "/").split("/") if p != "."]
+    if (not parts[-1:] or not parts[0] or ".." in parts or re.match(r"[a-z]:", parts[0], re.I)
+            or "__MACOSX" in parts or parts[-1].startswith("._")):
+        return None
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return "/".join(parts)
+
+
+def _zip_entries(data):
+    # counted here because zipfile builds an object per entry before we see any
+    if data.count(b"PK\x01\x02") > MAX_ENTRIES:
+        raise _LimitExceeded
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
         for info in zf.infolist():
-            if info.is_dir():
+            mode = stat.S_IFMT(info.external_attr >> 16)
+            if info.is_dir() or mode not in (0, stat.S_IFREG):
                 continue
+            if info.flag_bits & 0x1:
+                raise _Damaged("the archive is password-protected")
             # Without the UTF-8 flag zipfile decodes names as cp437
             name = info.filename if info.flag_bits & 0x800 else fix_zip_filename(info.filename)
-            name = os.path.basename(name)
-            wanted = name.lower().endswith(SUBTITLE_EXTS + SUBTITLE_SIDECAR_EXTS)
-            yield name, zf.extract(info, target) if wanted else None
+            with zf.open(info) as stream:
+                yield name, stream
 
 
-def save_and_extract(dest, filename, data, backend=None):
-    """Save downloaded bytes and extract when needed; never raises on bad content.
+def _tar_entries(data):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+        for info in tf:
+            if info.isreg():
+                yield info.name, tf.extractfile(info)
 
-    zip is handled natively; any other archive is listed by backend(path)
-    -> [(name, path)] when the host provides one (Kodi: vfs.rar / vfs.libarchive).
+
+class _Unpacker:
+    def __init__(self, dest_dir, backend, size):
+        self.dest, self.backend = dest_dir, backend
+        self.left = size + min(MAX_TOTAL_BYTES, max(MIN_ALLOWANCE, size * MAX_RATIO))
+        self.seen = self.written = 0
+        self.reason = ""
+        self.entries = []
+        self.subs = {}      # name -> path, in archive order
+        self.vobsub = {}    # name of a VobSub .sub -> its name without extension, folded
+        self.index = {}     # the same key -> path of an .idx
+
+    def add(self, name, stream, depth):
+        """Take one file: keep it, open it as an archive, or pass over it."""
+        head = self._read(stream, HEAD_BYTES)
+        kind = _sniff(head)
+        if kind in _EXTS:
+            self._keep(name, kind, self._whole(head, stream))
+        elif kind in _ARCHIVES and depth < MAX_ARCHIVES:
+            data = self._whole(head, stream)
+            folder = os.path.splitext(name)[0] + "/" if depth else ""
+            try:
+                for raw, entry in self._list(kind, name, data):
+                    self._add_entry(folder, raw, entry, depth + 1)
+            except _LimitExceeded:
+                raise
+            except _Damaged as e:
+                self.reason = str(e)
+            except Exception:  # the readers raise a dozen types on bad data
+                self.reason = "the archive is damaged or uses an unsupported method"
+        elif not depth:
+            self.reason = ("the site sent a page or a message instead of a subtitle"
+                           if kind == "page" else "not a subtitle or a supported archive")
+
+    def _add_entry(self, folder, raw, entry, depth):
+        self.seen += 1
+        if self.seen > MAX_ENTRIES:
+            raise _LimitExceeded
+        name = safe_name(raw)
+        if not name:
+            return
+        self.entries.append(folder + name)
+        if not isinstance(entry, str):
+            self.add(folder + name, entry, depth)
+        elif os.path.isfile(entry):
+            with open(entry, "rb") as stream:
+                self.add(folder + name, stream, depth)
+        elif name.lower().endswith(SUBTITLE_EXTS):  # a VFS address only Kodi can read
+            self.subs[self._free_name(folder + name)] = entry
+
+    def _list(self, kind, name, data):
+        """(packed name, stream or backend path) of an archive's files."""
+        if kind == "zip":
+            return _zip_entries(data)
+        if kind == "tar":
+            return _tar_entries(data)
+        if kind in _STREAMS:  # imported late: a stripped Python may lack bz2 or lzma
+            base = os.path.basename(name)
+            stem, ext = os.path.splitext(base)
+            stream = importlib.import_module(_STREAMS[kind]).open(io.BytesIO(data))
+            return [(stem if ext.lower() in (".gz", ".bz2", ".xz") else base, stream)]
+        if not self.backend:
+            raise _Damaged(f"{kind} archives cannot be opened here")
+        found = self.backend(self._write("." + kind, data))
+        if not found:
+            raise _Damaged(f"Kodi could not open the {kind} archive")
+        return found
+
+    def _read(self, stream, limit):
+        data = stream.read(min(limit, self.left + 1))
+        self.left -= len(data)
+        if self.left < 0:
+            raise _LimitExceeded
+        return data
+
+    def _whole(self, head, stream):
+        data = head + self._read(stream, MAX_FILE_BYTES)
+        if len(data) > MAX_FILE_BYTES:
+            raise _LimitExceeded
+        return data
+
+    def _write(self, ext, data):
+        self.written += 1
+        path = os.path.join(self.dest, f"{self.written:04d}{ext}")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def _keep(self, name, kind, data):
+        stem, ext = os.path.splitext(name)
+        if ext.lower() not in _EXTS[kind]:
+            # ".720p" or ".chs" at the end of a bare name is no extension
+            if ext.lower() not in SUBTITLE_EXTS + (".idx", ".txt", ".bin"):
+                stem = name
+            ext = _EXTS[kind][0]
+        path = self._write(ext.lower(), data)
+        if kind == "idx":
+            self.index[stem.lower()] = path
+            return
+        name = self._free_name(stem + ext)
+        self.subs[name] = path
+        if kind == "vobsub":
+            self.vobsub[name] = stem.lower()
+
+    def _free_name(self, name):
+        stem, ext = os.path.splitext(name)
+        n = 1
+        while name in self.subs:
+            n += 1
+            name = f"{stem} ({n}){ext}"
+        return name
+
+    def pair_vobsub(self):
+        """Put each .idx beside its .sub, where Kodi looks for it. The
+        pictures of a .sub without one cannot be shown."""
+        for name, key in self.vobsub.items():
+            if key in self.index:
+                os.replace(self.index.pop(key), os.path.splitext(self.subs[name])[0] + ".idx")
+            else:
+                del self.subs[name]
+                self.reason = "a VobSub .sub needs its .idx file"
+
+
+def unpack(downloaded, dest_dir, backend=None):
+    """DownloadResult of a DownloadedFile; never raises on bad content.
+
+    `files` are the packed names including folders, with the extension the
+    content calls for; `paths` are numbered files in dest_dir, which should
+    be empty. rar and 7z go through backend(path) -> [(name, path)], with
+    names relative to the archive's root. A path it returns is either a local
+    file, checked like everything else, or a VFS address that only Kodi can
+    read, which is passed on by its extension.
     """
-    filename = os.path.basename(filename)
-    path = os.path.join(dest, filename)
-    with open(path, "wb") as f:
-        f.write(data)
-    if filename.lower().endswith(SUBTITLE_EXTS):
-        return DownloadResult("ok", files=[filename], display_names=[filename], paths=[path])
-    if not filename.lower().endswith(ARCHIVE_EXTS):
-        return DownloadResult("invalid")
-    entries = {}  # the first of each name wins; macOS "._" resource forks are noise
+    os.makedirs(dest_dir, exist_ok=True)
+    before = set(os.listdir(dest_dir))
+    unpacker = _Unpacker(dest_dir, backend, len(downloaded.data))
+    name = safe_name(re.split(r"[\\/]", downloaded.filename)[-1]) or "subtitle"
     try:
-        found = _unzip(path) if filename.lower().endswith(".zip") else backend(path) if backend else ()
-        for name, entry_path in found:
-            try:  # bytes Kodi could not decode come back as lone surrogates; handing
-                name.encode("utf-8")  # such a name back to xbmcvfs segfaults Kodi
-            except UnicodeEncodeError:
-                continue
-            if not name.startswith("._"):
-                entries.setdefault(name, entry_path)
-    except Exception:
-        pass
-    files = [n for n in entries if n.lower().endswith(SUBTITLE_EXTS)]
-    if not files:
-        return DownloadResult("invalid", entries=list(entries))
-    return DownloadResult("ok", files=files, display_names=shorten_names(files),
-                          paths=[entries[n] for n in files])
+        unpacker.add(name, io.BytesIO(downloaded.data), 0)
+        unpacker.pair_vobsub()
+    except _LimitExceeded:
+        unpacker.subs = {}
+        unpacker.reason = "the archive holds too many files or unpacks to too much data"
+    if unpacker.subs:
+        return DownloadResult(files=list(unpacker.subs), paths=list(unpacker.subs.values()))
+    for path in (os.path.join(dest_dir, new) for new in set(os.listdir(dest_dir)) - before):
+        if os.path.isfile(path):  # a backend may have made folders of its own
+            os.remove(path)
+    return DownloadResult(INVALID_FILE, entries=unpacker.entries,
+                          reason=unpacker.reason or "no subtitle in the archive")
 
 
 def shorten_names(names):
-    """Trim the longest common prefix (up to a dot) so picker entries stay readable."""
+    """Trim the longest common prefix (up to a dot or folder) so picker entries stay readable."""
     if len(names) < 2:
         return list(names)
-    dot = os.path.commonprefix(names).rfind(".") + 1
-    return [n[dot:] for n in names]
+    prefix = os.path.commonprefix(names)
+    cut = max(prefix.rfind("."), prefix.rfind("/")) + 1
+    return [n[cut:] for n in names]

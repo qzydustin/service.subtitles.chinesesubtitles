@@ -1,19 +1,54 @@
 # -*- coding: utf-8 -*-
-"""Offline tests for the zip extractor and GBK filename recovery."""
+"""Offline tests for unpacking untrusted downloads and GBK filename recovery."""
+import bz2
+import gzip
 import io
+import lzma
 import os
+import stat
 import struct
-import sys
-import tempfile
+import tarfile
 import zipfile
 
-base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-lib_dir = os.path.join(base_dir, "resources", "lib")
-if lib_dir not in sys.path:
-    sys.path.insert(0, lib_dir)
+import pytest
 
+from core import archive
 from core._gbk_codec import decode_gbk, fix_zip_filename
-from core.archive import _unzip, save_and_extract
+from core.archive import shorten_names, unpack
+from core.models import INVALID_FILE, OK, DownloadedFile
+
+SRT = "1\n00:00:01,000 --> 00:00:02,000\n你好\n".encode()
+ASS = b"[Script Info]\nScriptType: v4.00+\n"
+VOBSUB = b"\0\0\x01\xba" + bytes(20)
+IDX = b"# VobSub index file, v7 (do not modify this line!)\n"
+RAR, SEVENZIP = b"Rar!\x1a\x07\x01\0", b"7z\xbc\xaf\x27\x1c"
+
+
+def make_zip(*entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries:
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def run(tmp_path, filename, data, backend=None):
+    """unpack() into a folder of its own, checking what holds for every result."""
+    parent = tmp_path / str(len(os.listdir(tmp_path)))
+    dest = parent / "dest"
+    result = unpack(DownloadedFile(filename, data), str(dest), backend)
+    assert os.listdir(parent) == ["dest"]
+    assert len(result.files) == len(result.paths) == len(set(result.files))
+    if result.status == OK:
+        assert result.files
+    else:
+        assert result.status == INVALID_FILE and result.reason and not os.listdir(dest)
+    return result
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def test_decode_gbk_basic():
@@ -71,71 +106,200 @@ def _create_zip_with_gbk_filename(zip_path, filename_gbk_bytes, content=b'fake s
         f.write(struct.pack('<4sHHHHIIH', b'PK\x05\x06', 0, 0, 1, 1, cd_size, cd_offset, 0))
 
 
-def test_unzip_recovers_cjk_filename():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        zip_path = os.path.join(tmpdir, 'test.zip')
-        gbk_name = '中文字幕.srt'.encode('gbk')
-        _create_zip_with_gbk_filename(zip_path, gbk_name, b'1\n00:00:01,000 --> 00:00:02,000\nHello')
-        entries = dict(_unzip(zip_path))
-        assert list(entries) == ['中文字幕.srt']
-        assert os.path.exists(entries['中文字幕.srt'])
+def test_shorten_names():
+    names = ["dir.a.1.ass", "dir.a.2.ass"]
+    assert shorten_names(names) == ["1.ass", "2.ass"]
+    assert shorten_names(["only.ass"]) == ["only.ass"]
+    assert shorten_names([]) == []
+    assert shorten_names(["S1/x.ass", "S1/y.ass"]) == ["x.ass", "y.ass"]
 
 
-def test_unzip_lists_but_skips_non_subtitles():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        zip_path = os.path.join(tmpdir, 'test.zip')
-        with zipfile.ZipFile(zip_path, 'w') as zf:
-            zf.writestr('readme.txt', 'not a subtitle')
-        assert dict(_unzip(zip_path)) == {'readme.txt': None}
-        assert not os.path.exists(zip_path + '_extracted')
+# ---- what a file is ----
+
+@pytest.mark.parametrize("name, data, expected", [
+    ("a.srt", SRT, "a.srt"),
+    ("a.bin", SRT, "a.srt"),
+    ("a.ass", SRT, "a.srt"),
+    ("a.zip.srt", ASS, "a.zip.ass"),
+    ("a.ssa", ASS, "a.ssa"),
+    ("Show.S01E01.720p", SRT, "Show.S01E01.720p.srt"),
+    ("a", SRT.decode().encode("utf-16"), "a.srt"),
+    ("a", SRT.decode().encode("utf-16-le"), "a.srt"),
+    ("a", SRT.decode().encode("utf-16-be"), "a.srt"),
+    ("a", b"\xef\xbb\xbf" + ASS, "a.ass"),
+    ("a", SRT.decode().encode("gbk"), "a.srt"),
+    ("a", SRT.decode().encode("big5"), "a.srt"),
+    ("a", b"WEBVTT\n\n00:01.000 --> 00:02.000\n", "a.vtt"),
+    ("a", b"<SAMI>\n<HEAD>", "a.smi"),
+    ("a.txt", b"{25}{75}Hello\n", "a.sub"),
+    ("a", b"PG" + bytes(8) + b"\x16" + bytes(4), "a.sup"),
+    ("C:\\fakepath\\..\\a.srt", SRT, "a.srt"),
+])
+def test_content_decides(tmp_path, name, data, expected):
+    result = run(tmp_path, name, data)
+    assert result.files == [expected]
+    assert os.path.splitext(result.paths[0])[1] == os.path.splitext(expected)[1]
+    assert read(result.paths[0]) == data
 
 
-def test_save_and_extract_uses_the_backend_listing():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        listing = [('readme.txt', 'rar://p/readme.txt'), ('ep01.srt', 'rar://p/ep01.srt'),
-                   ('ep01.srt', 'rar://p/Subs/ep01.srt'), ('._ep01.srt', 'rar://p/__MACOSX/._ep01.srt'),
-                   ('\udcd6\udcd0.srt', 'rar://p/\udcd6\udcd0.srt')]  # undecodable bytes, as libarchive lists them
-        result = save_and_extract(tmpdir, 'pack.rar', b'Rar!', backend=lambda path: listing)
-        assert (result.files, result.paths) == (['ep01.srt'], ['rar://p/ep01.srt'])
-        result = save_and_extract(tmpdir, 'pack.rar', b'Rar!', backend=lambda path: 1 / 0)
-        assert (result.status, result.entries) == ('invalid', [])
-        assert save_and_extract(tmpdir, 'pack.rar', b'Rar!').status == 'invalid'
+@pytest.mark.parametrize("data", [
+    b"<!DOCTYPE html><pre>00:00:01,000 --> 00:00:02,000</pre>",
+    b'{"error": "00:00:01,000 --> 00:00:02,000"}', b"[]"])
+def test_error_page_named_srt(tmp_path, data):
+    assert "page" in run(tmp_path, "a.srt", data).reason
 
 
-def test_save_and_extract_reports_archive_contents():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, 'w') as zf:
-            zf.writestr('share.doc', 'pan link')
-            zf.writestr('readme.txt', 'noise')
-        result = save_and_extract(tmpdir, 'pack.zip', buf.getvalue())
-        assert result.status == 'invalid' and result.entries == ['share.doc', 'readme.txt']
-        with zipfile.ZipFile(buf, 'a') as zf:
-            zf.writestr('Movie.srt', '1\n')
-        result = save_and_extract(tmpdir, 'pack.zip', buf.getvalue())
-        assert result.status == 'ok' and result.files == ['Movie.srt']
+@pytest.mark.parametrize("data", [b"", b"MZ\x90\0", b"hello", bytes(300)])
+def test_neither_subtitle_nor_archive(tmp_path, data):
+    assert run(tmp_path, "a.srt", data).files == []
 
 
-def test_save_and_extract_keeps_the_first_of_duplicate_names():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, 'w') as zf:
-            zf.writestr('a/Movie.srt', 'first')
-            zf.writestr('b/Movie.srt', 'second')
-            zf.writestr('__MACOSX/._Movie.srt', 'resource fork')
-        result = save_and_extract(tmpdir, 'pack.zip', buf.getvalue())
-        assert result.files == ['Movie.srt']
-        with open(result.paths[0]) as f:
-            assert f.read() == 'first'
+# ---- archives ----
+
+def test_zip_recovers_gbk_names(tmp_path):
+    path = tmp_path / "gbk.zip"
+    _create_zip_with_gbk_filename(path, "中文字幕.srt".encode("gbk"), SRT)
+    assert run(tmp_path, "x.zip", read(path)).files == ["中文字幕.srt"]
 
 
-def test_unzip_keeps_vobsub_sidecar():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        zip_path = os.path.join(tmpdir, 'test.zip')
-        with zipfile.ZipFile(zip_path, 'w') as zf:
-            zf.writestr('pack.chs.sub', b'\x00\x00fake vobsub')
-            zf.writestr('pack.chs.idx', b'VobSub index')
-            zf.writestr('readme.txt', 'noise')
-        entries = dict(_unzip(zip_path))
-        assert list(entries) == ['pack.chs.sub', 'pack.chs.idx', 'readme.txt']
-        assert os.path.exists(entries['pack.chs.idx']) and entries['readme.txt'] is None
+def test_zip_without_subtitles_lists_its_entries(tmp_path):
+    result = run(tmp_path, "x.zip", make_zip(("share.doc", "pan link"), ("readme.txt", "noise"),
+                                             ("__MACOSX/._a.srt", "fork"), ("._b", "fork")))
+    assert result.entries == ["share.doc", "readme.txt"]
+
+
+def test_same_names_in_different_folders(tmp_path):
+    result = run(tmp_path, "x.zip", make_zip(("S1/E01.srt", SRT), ("S2/E01.srt", SRT + b"2"),
+                                             ("S2/E01.txt", SRT + b"3"), ("setup.exe", "MZ")))
+    assert result.files == ["S1/E01.srt", "S2/E01.srt", "S2/E01 (2).srt"]
+    assert [read(p) for p in result.paths] == [SRT, SRT + b"2", SRT + b"3"]
+
+
+def test_vobsub_pairs_stay_together(tmp_path):
+    data = make_zip(("a/x.chs.idx", IDX), ("a/x.chs.sub", VOBSUB), ("b/x.chs.sub", VOBSUB + b"b"),
+                    ("b/x.chs.idx", IDX + b"b"), ("lone.sub", VOBSUB))
+    result = run(tmp_path, "x.zip", data)
+    assert result.files == ["a/x.chs.sub", "b/x.chs.sub"]
+    assert [read(p[:-4] + ".idx") for p in result.paths] == [IDX, IDX + b"b"]
+
+
+def test_lone_vobsub_file(tmp_path):
+    assert ".idx" in run(tmp_path, "x.sub", VOBSUB).reason
+
+
+@pytest.mark.parametrize("compress", [gzip.compress, bz2.compress, lzma.compress])
+def test_compressed_file_and_tar(tmp_path, compress):
+    assert run(tmp_path, "Movie.srt.gz", compress(SRT)).files == ["Movie.srt"]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        info = tarfile.TarInfo("S1/a.srt")
+        info.size = len(SRT)
+        tf.addfile(info, io.BytesIO(SRT))
+    assert run(tmp_path, "pack.tar", buf.getvalue()).files == ["S1/a.srt"]
+    assert run(tmp_path, "pack.tar.gz", compress(buf.getvalue())).files == ["pack/S1/a.srt"]
+
+
+def test_one_level_of_nesting(tmp_path):
+    inner = make_zip(("E01.srt", SRT))
+    assert run(tmp_path, "x.zip", make_zip(("Show.S01.zip", inner))).files == ["Show.S01/E01.srt"]
+    result = run(tmp_path, "x.zip", make_zip(("b.zip", make_zip(("a.zip", inner)))))
+    assert result.entries == ["b.zip", "b/a.zip"]
+
+
+def test_damaged_inner_archive_does_not_hide_the_rest(tmp_path):
+    data = make_zip(("bad.zip", make_zip(("a.srt", SRT))[:40]), ("ok.srt", SRT))
+    assert run(tmp_path, "x.zip", data).files == ["ok.srt"]
+
+
+# ---- hostile archives ----
+
+@pytest.mark.parametrize("name", ["../evil.srt", "a/../../evil.srt", "/tmp/evil.srt",
+                                  "..\\evil.srt", "C:\\evil.srt"])
+def test_path_traversal(tmp_path, name):
+    result = run(tmp_path, "x.zip", make_zip((name, SRT), ("ok.srt", SRT)))
+    assert result.files == ["ok.srt"]
+
+
+def test_symlinks_and_devices(tmp_path):
+    link = zipfile.ZipInfo("link.srt")
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    assert run(tmp_path, "x.zip", make_zip((link, "/etc/passwd"))).files == []
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.FIFOTYPE):
+            info = tarfile.TarInfo("x.srt")
+            info.type, info.linkname = kind, "/etc/passwd"
+            tf.addfile(info)
+    assert run(tmp_path, "x.tar", buf.getvalue()).files == []
+
+
+def test_bombs(tmp_path):
+    bomb = SRT + bytes(20 * 1024 * 1024)
+    for data in (make_zip(("ok.srt", SRT), ("a.srt", bomb)), gzip.compress(bomb),
+                 make_zip(("in.zip", make_zip(("a.srt", bomb))))):
+        assert "too much" in run(tmp_path, "x.zip", data).reason
+
+
+def test_limits(tmp_path, monkeypatch):
+    pack = make_zip(*((f"{n}.srt", SRT) for n in range(5)))
+    monkeypatch.setattr(archive, "MAX_ENTRIES", 4)
+    assert "too many" in run(tmp_path, "x.zip", pack).reason
+    monkeypatch.setattr(archive, "MAX_ENTRIES", 5)
+    assert len(run(tmp_path, "x.zip", pack).files) == 5
+    big = make_zip(("a.srt", SRT + bytes(20000)))
+    monkeypatch.setattr(archive, "MAX_FILE_BYTES", 10000)
+    assert "too much" in run(tmp_path, "x.zip", big).reason
+
+
+def test_lying_size_header(tmp_path):
+    body = SRT + bytes(20 * 1024 * 1024)
+    honest = make_zip(("a.srt", body))
+    for claim in (10, 60, 2 ** 31):  # far less and far more than it unpacks to
+        lying = honest.replace(struct.pack("<I", len(body)), struct.pack("<I", claim))
+        assert lying != honest
+        assert run(tmp_path, "x.zip", lying).files == []
+
+
+def test_encrypted_zip(tmp_path):
+    data = bytearray(make_zip(("a.srt", SRT)))
+    data[data.index(b"PK\x01\x02") + 8] |= 1
+    assert "password" in run(tmp_path, "x.zip", bytes(data)).reason
+
+
+def test_damaged_archives_never_raise(tmp_path):
+    whole = make_zip(("a.srt", SRT * 50), ("b.srt", SRT))
+    for cut in range(4, len(whole), 7):
+        run(tmp_path, "x.zip", whole[:cut])
+    for data in (gzip.compress(SRT), bz2.compress(SRT), lzma.compress(SRT)):
+        assert "damaged" in run(tmp_path, "x", data[:-6]).reason
+
+
+# ---- rar and 7z through the host ----
+
+def test_backend_listing(tmp_path):
+    listing = [("readme.txt", "rar://p/readme.txt"), ("S1/ep01.srt", "rar://p/S1/ep01.srt"),
+               ("S2/ep01.srt", "rar://p/S2/ep01.srt"), ("__MACOSX/._ep01.srt", "rar://p/m"),
+               ("../up.srt", "rar://p/../up.srt"),
+               ("\udcd6\udcd0.srt", "rar://p/\udcd6\udcd0.srt")]  # as libarchive lists bad bytes
+    result = run(tmp_path, "pack.zip", RAR, lambda path: listing)
+    assert result.files == ["S1/ep01.srt", "S2/ep01.srt"]
+    assert result.paths == ["rar://p/S1/ep01.srt", "rar://p/S2/ep01.srt"]
+
+
+def test_backend_that_copies_files_out_gets_them_checked(tmp_path):
+    def backend(path):
+        assert path.endswith(".7z") and read(path) == SEVENZIP
+        found = []
+        for name, data in (("page.srt", b"<html>"), ("a.txt", SRT)):
+            out = os.path.join(os.path.dirname(path), name)
+            with open(out, "wb") as f:
+                f.write(data)
+            found.append((name, out))
+        return found
+    assert run(tmp_path, "pack.rar", SEVENZIP, backend).files == ["a.srt"]
+
+
+def test_backend_missing_or_failing(tmp_path):
+    assert "rar" in run(tmp_path, "pack.rar", RAR).reason
+    assert "rar" in run(tmp_path, "pack.rar", RAR, lambda path: []).reason
+    assert run(tmp_path, "pack.rar", RAR, lambda path: 1 / 0).files == []

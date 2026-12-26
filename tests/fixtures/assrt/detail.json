@@ -1,0 +1,7 @@
+{"status": 0, "sub": {"result": "succeed", "action": "detail", "subs": [
+  {"filename": "洛东江大决战.1976.DVD.X264.AAC.HALFCDi.rar", "id": 602333, "down_count": 14, "size": 20180,
+   "native_name": "洛东江大决战 / Commando on the Nakdong River", "subtype": "VobSub", "release_site": "个人",
+   "url": "http://file0.assrt.net/download/602333/a.rar?_=1450914208&-=SIGNED&api=1",
+   "filelist": [{"url": "http://file0.assrt.net/onthefly/602333/-/1/a.srt?_=1450914208&-=SIGNED&api=1",
+                 "f": "洛东江大决战.1976.DVD.X264.AAC.HALFCDi.srt", "s": "52KB"}],
+   "videoname": "낙동강은 흐르는가", "lang": {"desc": "双语", "langlist": {"langdou": true}}}]}}

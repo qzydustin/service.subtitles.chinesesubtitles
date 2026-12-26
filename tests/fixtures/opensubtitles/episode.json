@@ -1,0 +1,14 @@
+{"total_pages": 1, "total_count": 1, "per_page": 50, "page": 1, "data": [
+  {"id": "8520224", "type": "subtitle", "attributes": {
+    "subtitle_id": "8520224", "language": "fr", "download_count": 147, "hearing_impaired": false, "fps": 0,
+    "from_trusted": false, "ai_translated": false, "nb_cd": 1, "machine_translated": false,
+    "release": "Desperate Housewives S01E05 Come In, Stranger (VO+STFR&EN)_track4",
+    "uploader": {"uploader_id": null, "name": "Anonymous", "rank": "anonymous"},
+    "feature_details": {"feature_id": 805, "feature_type": "Episode", "year": 2004,
+      "title": "Come In, Stranger", "movie_name": "Beautés désespérées - S01E05  La Peur au ventre",
+      "imdb_id": 558705, "tmdb_id": 38366, "season_number": 1, "episode_number": 5,
+      "parent_imdb_id": 410975, "parent_title": "Desperate Housewives", "parent_tmdb_id": 693,
+      "parent_feature_id": 107},
+    "url": "https://www.opensubtitles.com/fr/subtitles/desperate-housewives-s01e05",
+    "files": [{"file_id": 9443515, "cd_number": 1,
+      "file_name": "Desperate Housewives S01E05 Come In_ Stranger (VO+STFR.EN)_track4_fre"}]}}]}

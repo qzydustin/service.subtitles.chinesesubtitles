@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Title and filename parsing: seasons, years, release names."""
+"""Title and filename parsing: seasons, episodes, years, release names."""
 import re
+from dataclasses import dataclass
+from datetime import date
 
 CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
@@ -48,13 +50,16 @@ VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts",
 FOLDER_SEASON_RE = re.compile(rf'(?:{_CN_SEASON}|{_WORD_SEASON}|S(\d{{1,2}}))\s*$', re.I)
 # episode markers, most specific first; (?P<s>) is the season when the form carries one
 EPISODE_RES = tuple(re.compile(p, re.I) for p in (
-    r's(?P<s>\d{1,2})[.\s]*ep?(?P<e>\d{1,3})\b',
+    r's(?P<s>\d{1,2})[.\s_]*ep?(?P<e>\d{1,4})(?!\d)',
     rf'第(?P<s>[{_CN_DIGITS}\d]+)季.*?第\s*(?P<e>\d+)\s*集',
     r'\bep?(?P<e>\d{1,3})\b',
-    r'第\s*(?P<e>\d{1,3})\s*[集话話]',
+    r'第\s*(?P<e>\d{1,4})\s*[集话話回]',
+    r'(?<![a-z0-9])(?P<s>\d{1,2})x(?P<e>\d{2,3})(?![a-z0-9])',
     # fansub "[Group] Title - 03 [BD]" / "- 03v2": the spaced dash excludes
     # DTS-HD, the lookahead excludes "- 1080p" and "- 5.1"
     r'(?:^|[\s_])-[\s_]*(?P<e>\d{1,3})(?:v\d)?(?=[\s_\[(]|\.(?!\d)|$)',
+    # fansub "[Group][Title][03][1080p]", "[03v2]", "【03】"; years have four digits
+    r'[\[【](?P<e>\d{1,3})(?:v\d)?(?:\s*end)?[\]】]',
 ))
 YEAR_TOKEN_RE = re.compile(rf'^{_CENTURY}$')
 
@@ -98,7 +103,7 @@ def parse_filename(name):
     """Extract {title, year, season, episode} from a release filename.
 
     Rules applied in order: the first episode marker (title stops there),
-    a standalone (19|20)xx token as year (title stops there), then separator
+    the last standalone (19|20)xx token as year (title stops there), then separator
     '.'/'_'/'-'/' ' -> space and best-effort release-tag stripping (residue
     like a lone 'DL' can survive in files without year or episode markers).
     Fields stay empty when nothing parses.
@@ -116,10 +121,110 @@ def parse_filename(name):
         name = name[:start]
 
     tokens = re.split(r"[.\-_ ]+", name)
-    for i, token in enumerate(tokens):
-        if YEAR_TOKEN_RE.match(token):
-            out["year"] = token
-            tokens = tokens[:i]
-            break
+    # the last one, never the first word: "2001.A.Space.Odyssey.1968",
+    # "Blade.Runner.2049.2017"; a year still to come belongs to the title
+    years = [i for i, token in enumerate(tokens) if i and YEAR_TOKEN_RE.match(token)
+             and int(token) <= date.today().year + 1]
+    if years:
+        out["year"] = tokens[years[-1]]
+        tokens = tokens[:years[-1]]
     out["title"] = " ".join(filter(None, (RELEASE_JUNK_RE.sub("", t) for t in tokens))).strip()
     return out
+
+
+# ---- what a subtitle or video name covers ----
+
+@dataclass(frozen=True)
+class Coverage:
+    """Seasons and episodes a name states. Empty means it states none;
+    special marks OVA, SP and the like, which no regular episode matches."""
+    seasons: tuple = ()
+    episodes: tuple = ()
+    special: bool = False
+
+
+_SEASON_SPAN_RES = tuple(re.compile(p, re.I) for p in (
+    r'(?<![a-z0-9])s(\d{1,2})\s*[-~–]\s*s?(\d{1,2})(?![\dpx])',
+    rf'第?([{_CN_DIGITS}\d]+)\s*[-~–至到]\s*第?([{_CN_DIGITS}\d]+)\s*季',
+    r'seasons?\s*(\d{1,2})\s*[-~–]\s*(\d{1,2})',
+))
+_EPISODE_SPAN_RES = tuple(re.compile(p, re.I) for p in (
+    r's\d{1,2}[.\s_]*ep?(\d{1,3})\s*(?:[-~–]\s*(?:s\d{1,2})?ep?|[-~–]|ep?)(\d{1,3})(?![\dpix])',
+    r'第\s*(\d{1,3})\s*[-~–至到]\s*第?\s*(\d{1,3})\s*[集话話回]',
+    r'[\[【(](\d{1,3})\s*[-~–]\s*(\d{1,3})(?:\s*(?:end|fin|全))?[\]】)]',
+    r'(?<![a-z0-9])ep?(\d{1,3})\s*[-~–]\s*ep?(\d{1,3})(?![\dpix])',
+))
+_BARE_SEASON_RE = re.compile(r'(?<![a-z0-9])s(\d{1,2})(?![a-z0-9])', re.I)
+SPECIAL_RE = re.compile(r'(?<![a-z])(?:ova|oad|ona|sp|specials?|ncop|nced)(?=[\s._\-\[\]()]|\d|$)'
+                        r'|特别篇|特別篇|番外|总集篇|總集篇|剧场版|劇場版', re.I)
+
+
+def _span(regexes, name):
+    for regex in regexes:
+        m = regex.search(name)
+        if m:
+            first, last = season_number(m.group(1)), season_number(m.group(2))
+            if first < last <= first + 200:
+                return tuple(range(first, last + 1))
+    return ()
+
+
+def coverage(name):
+    """Coverage of a release, subtitle or work name."""
+    seasons = _span(_SEASON_SPAN_RES, name)
+    episodes = _span(_EPISODE_SPAN_RES, name)
+    season, episode = episode_marker(name)
+    if not seasons:
+        if season is None:
+            m = SEASON_RE.search(name) or _BARE_SEASON_RE.search(name)
+            season = season_number(next(g for g in m.groups() if g)) if m else None
+            season = season or None  # an unparsable numeral states nothing
+        seasons = () if season is None else (season,)
+    if not episodes and episode is not None:
+        episodes = (episode,)
+    return Coverage(seasons, episodes, bool(SPECIAL_RE.search(name)) or seasons == (0,))
+
+
+# ---- release properties ----
+
+@dataclass(frozen=True)
+class Release:
+    """Properties that decide whether a subtitle's timing fits a video."""
+    source: str = ""        # bluray, web, hdtv, dvd
+    platform: str = ""      # amzn, nf, ...
+    resolution: str = ""
+    edition: frozenset = frozenset()
+    group: str = ""
+
+
+_SOURCES = (("bluray", r'blu-?ray|bd-?rip|br-?rip|bdremux|uhd'), ("web", r'web-?dl|web-?rip|web'),
+            ("hdtv", r'hdtv|pdtv'), ("dvd", r'dvd-?rip|dvd'))
+_SOURCE_RES = tuple((key, re.compile(rf'(?<![a-z0-9])(?:{p})(?![a-z0-9])', re.I))
+                    for key, p in _SOURCES)
+_PLATFORM_RE = re.compile(r'(?<![a-z0-9])(amzn|nf|dsnp|hmax|max|atvp|hulu|itunes|cr|baha)(?![a-z0-9])', re.I)
+_RESOLUTION_RE = re.compile(r'(?<!\d)(\d{3,4})[pi](?![a-z0-9])|(?<![a-z0-9])(4k)(?![a-z0-9])', re.I)
+_EDITION_RE = re.compile(r"(?<![a-z])(extended|unrated|remastered|theatrical|imax|"
+                         r"directors?[ ._'’]?s?[ ._]?cut)(?![a-z])|(加长版?|导演剪辑版?)", re.I)
+_GROUP_RE = re.compile(r'-([a-z0-9]{2,20})(?:\[[a-z0-9.]+\])?$', re.I)
+_FANSUB_RE = re.compile(r'^[\[【]([^\]】]{2,40})[\]】]')
+_NOT_GROUPS = {"dl", "rip", "ray", "hd", "ma", "es", "x"}
+_SUB_TAIL_RE = re.compile(r'(?:[._ \-](?:chs|cht|eng|zh|en|sc|tc|cn|gb|big5|简体?|繁体?|英文?|中英|双语|简英|繁英)'
+                          r'(?:[&+._](?:chs|cht|eng|en))*)+$', re.I)
+
+
+def parse_release(name):
+    """Release properties stated by a video or subtitle name."""
+    stem = re.sub(r'\.(?:srt|ass|ssa|sub|sup|vtt|zip|rar|7z)$', '', name.strip(), flags=re.I)
+    if stem.lower().endswith(VIDEO_EXTS):
+        stem = stem[:stem.rfind(".")]
+    stem = _SUB_TAIL_RE.sub("", stem)
+    platform, resolution = _PLATFORM_RE.search(stem), _RESOLUTION_RE.search(stem)
+    group = _GROUP_RE.search(stem) or _FANSUB_RE.search(stem)
+    group = group.group(1).lower() if group else ""
+    return Release(
+        source=next((key for key, regex in _SOURCE_RES if regex.search(stem)), ""),
+        platform=platform.group(1).lower() if platform else "",
+        resolution=(resolution.group(1) or "2160") if resolution else "",
+        edition=frozenset(re.sub(r"[^a-z\u4e00-\u9fff]", "", m.group(0).lower())
+                          for m in _EDITION_RE.finditer(stem)),
+        group="" if group in _NOT_GROUPS or re.fullmatch(r'\d+[pi]?', group) else group)
