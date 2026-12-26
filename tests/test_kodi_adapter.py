@@ -627,7 +627,7 @@ def season(folder, play, *episodes):
 @pytest.mark.parametrize("name, last, why", [
     ("Show.S01E01.srt", 3000, "0:50:00 of 1:40:00"),
     ("Show.S01E02.srt", 5700, "30714"),
-    ("Show.S01E02.srt", 3000, "30714, 0:50:00 of 1:40:00")])
+    ("Show.S01E02.srt", 3000, "30714 / 0:50:00 of 1:40:00")])
 def test_a_lone_file_that_does_not_fit_is_asked_about_once(monkeypatch, folder, play, settings,
                                                            name, last, why, yes):
     season(folder, play, 1, 2)

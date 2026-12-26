@@ -145,7 +145,7 @@ class HandoffSession:
     def cancel(self):
         """End the session, whatever its state; the port is closed on return."""
         self.closed.set()
-        self._verdicts.put("电视端已结束本次会话 / Session ended on the TV")
+        self._verdicts.put("ended")
         if self._thread:
             self._thread.join(3)
 
@@ -231,7 +231,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._authorised():
             return self._reply(404)
         nonce = secrets.token_urlsafe(16)
-        self._reply(200, _page(self.server.session, nonce), "text/html", {
+        self._reply(200, _page(self.server.session, nonce, self._texts()), "text/html", {
             "Content-Security-Policy":
                 f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
                 "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -245,11 +245,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(404)
         length = self.headers.get("Content-Length", "")
         if not re.fullmatch(r"[0-9]{1,12}", length) or int(length) == 0:
-            return self._answer(400, "文件是空的 / The file is empty")
+            return self._answer(400, "empty")
         if int(length) > session.max_bytes:
-            return self._answer(413, "文件太大 / The file is too large")
+            return self._answer(413, "large")
         if not session.uploading.acquire(blocking=False):
-            return self._answer(409, "正在接收另一个文件 / Another file is being received")
+            return self._answer(409, "busy")
         try:
             self._receive(session, int(length))
         finally:
@@ -259,7 +259,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.allow(self.connection, UPLOAD_SECONDS)
         data = self.rfile.read(length)
         if len(data) < length:
-            return self._answer(400, "文件没有传完，请重试 / Upload incomplete, try again")
+            return self._answer(400, "cut")
         self.server.release(self.connection)    # it still gets the verdict
         reason = session.judge(DownloadedFile(clean_name(self.headers.get("X-File-Name", "")),
                                               data))
@@ -279,8 +279,14 @@ class _Handler(BaseHTTPRequestHandler):
                 and secrets.compare_digest(self.path.encode("latin-1"),
                                            f"/{session.token}".encode("latin-1")))
 
+    def _texts(self):
+        """The page's texts in the phone's language."""
+        return _TEXTS["zh" if "zh" in self.headers.get("Accept-Language", "zh").lower() else "en"]
+
     def _answer(self, status, message):
-        self._reply(status, json.dumps({"message": message}), "application/json")
+        """message: a key of _TEXTS, or what the caller of the session said."""
+        self._reply(status, json.dumps({"message": self._texts().get(message, message)}),
+                    "application/json")
 
     def _reply(self, status, body="", kind="text/plain", headers=()):
         """send_response_only: no Server header that names the Python version."""
@@ -295,72 +301,128 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _page(session, nonce):
+def _page(session, nonce, texts):
+    scripted = ("empty", "large", "sending", "checking", "over", "lost")
     return _PAGE.substitute(
+        {key: html.escape(text) for key, text in texts.items()},
         nonce=nonce, max_bytes=session.max_bytes, title=html.escape(session.title),
         details="".join(f"<p>{html.escape(line)}</p>" for line in session.details),
-        page_url=html.escape(session.page_url))
+        page_url=html.escape(session.page_url),
+        texts=json.dumps({key: texts[key] for key in scripted}))
 
+
+_TEXTS = {
+    "zh": {
+        "lang": "zh-CN", "heading": "发送字幕到 Kodi",
+        "get": "下载字幕", "get_hint": "在字幕页面完成验证并下载，无需解压。", "open": "打开字幕页面",
+        "pick": "选择文件", "pick_hint": "返回本页，选择刚下载的文件。", "choose": "点击选择文件",
+        "confirm": "文件来自上面的字幕页面", "send": "发送到 Kodi",
+        "done": "发送成功", "done_hint": "Kodi 已收到字幕，可以关闭本页。",
+        "network": "手机和 Kodi 需在同一局域网内。如遇问题，请改用手机自带的浏览器。",
+        "sending": "正在发送…", "checking": "Kodi 正在检查文件…",
+        "empty": "文件为空", "large": "文件过大", "busy": "正在接收另一个文件",
+        "cut": "文件传输不完整，请重试", "ended": "Kodi 已结束本次传输",
+        "over": "页面已失效，请在 Kodi 上重新开始", "lost": "连接中断，请检查网络，或在 Kodi 上重新开始"},
+    "en": {
+        "lang": "en", "heading": "Send a subtitle to Kodi",
+        "get": "Download", "get_hint": "Pass the site's check and download. No need to unpack.",
+        "open": "Open the subtitle page",
+        "pick": "Choose the file", "pick_hint": "Come back here with the file you downloaded.",
+        "choose": "Tap to choose a file",
+        "confirm": "The file comes from the page above", "send": "Send to Kodi",
+        "done": "Delivered", "done_hint": "Kodi has the subtitle. You can close this page.",
+        "network": "Keep the phone on the same network as Kodi, and use its normal browser.",
+        "sending": "Sending…", "checking": "Kodi is checking the file…",
+        "empty": "The file is empty", "large": "The file is too large",
+        "busy": "Another file is being received", "cut": "Upload incomplete, try again",
+        "ended": "Session ended on the TV", "over": "Session over, start again in Kodi",
+        "lost": "Connection lost. Check the network, or start again in Kodi."},
+}
 
 _PAGE = Template("""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="$lang">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>发送字幕到 Kodi</title>
+<meta name="color-scheme" content="light dark">
+<title>$heading</title>
 <style nonce="$nonce">
-body { font: 17px/1.5 system-ui, sans-serif; max-width: 34em; margin: 0 auto; padding: 16px;
-       color: #222; background: #fff; overflow-wrap: anywhere; }
-h1 { font-size: 22px; } h2 { font-size: 19px; margin: 0; }
-section { background: #f1f3f5; border-radius: 10px; padding: 12px 14px; }
-section p { margin: 4px 0 0; }
-small { color: #666; display: block; }
-li { margin: 14px 0; }
-a.site, button { display: block; box-sizing: border-box; width: 100%; padding: 13px; border: 0;
-       border-radius: 10px; background: #1565c0; color: #fff; font: inherit; text-align: center;
-       text-decoration: none; }
-button:disabled { background: #9aa5b1; }
-input[type=file] { width: 100%; font: inherit; }
-input[type=checkbox] { width: 20px; height: 20px; vertical-align: middle; }
-progress { width: 100%; }
-#result { font-weight: bold; } .good { color: #1b7a2f; } .bad { color: #b3261e; }
+:root { --page: #f5f5f7; --card: #fff; --text: #1d1d1f; --soft: #6e6e73; --line: #d2d2d7;
+        --main: #0b62c4; --tint: #e8f1fc; --good: #1b7a2f; --bad: #b3261e; }
+@media (prefers-color-scheme: dark) {
+  :root { --page: #000; --card: #1c1c1e; --text: #f5f5f7; --soft: #a1a1a6; --line: #48484a;
+          --main: #6cb0ff; --tint: #14304f; --good: #5fd17a; --bad: #ff8a80; }
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+body { font: 16px/1.5 system-ui, sans-serif; color: var(--text); background: var(--page);
+       max-width: 30rem; margin: 0 auto; padding: 24px 16px 32px; overflow-wrap: anywhere; }
+header { padding: 0 4px 20px; }
+header p, .hint, footer { color: var(--soft); font-size: 14px; }
+h1 { font-size: 24px; line-height: 1.3; margin: 2px 0 4px; }
+h2 { font-size: 17px; }
+section { background: var(--card); border-radius: 16px; padding: 18px 16px 16px;
+          margin-bottom: 12px; }
+.hint { margin: 2px 0 14px; }
+a.site, .file, button { display: block; width: 100%; padding: 13px 16px; border-radius: 12px;
+       font: inherit; font-weight: 600; text-align: center; text-decoration: none; }
+a.site { background: var(--tint); color: var(--main); }
+.file { position: relative; border: 1.5px dashed var(--line); color: var(--main); }
+.file.chosen { border-style: solid; border-color: var(--main); color: var(--text); }
+.file input { position: absolute; top: 0; left: 0; width: 100%; height: 100%; opacity: 0; }
+.file:focus-within, a:focus-visible, button:focus-visible { outline: 3px solid var(--main);
+       outline-offset: 2px; }
+.confirm { display: flex; align-items: center; gap: 10px; padding: 14px 2px 0; }
+.confirm input { width: 20px; height: 20px; flex: none; accent-color: var(--main); }
+button { border: 0; background: var(--main); color: var(--card); margin-top: 16px; }
+button:disabled { background: var(--line); color: var(--soft); }
+progress { display: block; width: 100%; height: 6px; margin-top: 16px; accent-color: var(--main); }
+#result { font-weight: 600; text-align: center; }
+#result.bad { color: var(--bad); }
+#result:not(:empty) { padding: 12px 0 4px; }
+#done { text-align: center; padding: 40px 16px; }
+#done svg { width: 56px; height: 56px; color: var(--good); }
+#done h2 { font-size: 22px; margin-top: 8px; }
+footer { padding: 8px 4px 0; }
 </style>
 </head>
 <body>
-<h1>发送字幕到 Kodi<small>Send a subtitle to Kodi</small></h1>
-<section><h2>$title</h2>$details</section>
-<div id="steps">
-<ol>
-<li>打开字幕的官方页面，按网站要求完成验证，下载字幕文件或压缩包。
-<small>Open the official page, pass its check and download the file.</small>
-<a class="site" href="$page_url" target="_blank"
-rel="noopener noreferrer">打开官方页面 / Open page</a></li>
-<li>回到本页，选择刚下载的文件，不用解压。
-<small>Come back here and choose the downloaded file, no need to unpack it.</small>
-<input type="file" id="file"></li>
-<li><label><input type="checkbox" id="confirm"> 我确认文件是从上面的官方页面下载的
-<small>I confirm that the file comes from the page above.</small></label></li>
-</ol>
-<button id="send" disabled>发送到 Kodi / Send</button>
+<header><p>$heading</p><h1>$title</h1>$details</header>
+<main id="steps">
+<section><h2>1. $get</h2><p class="hint">$get_hint</p>
+<a class="site" href="$page_url" target="_blank" rel="noopener noreferrer">$open</a></section>
+<section><h2>2. $pick</h2><p class="hint">$pick_hint</p>
+<label class="file" id="box"><span id="name">$choose</span><input type="file" id="file"></label>
+<label class="confirm"><input type="checkbox" id="confirm">$confirm</label>
+<button id="send" disabled>$send</button>
 <progress id="progress" max="1" value="0" hidden></progress>
-</div>
-<p id="result" role="status"></p>
-<small>手机和 Kodi 要在同一个局域网。请用手机自带的浏览器打开本页。
-Keep the phone on the same network as Kodi and use its normal browser.</small>
+<p id="result" role="status"></p></section>
+</main>
+<section id="done" role="status" hidden>
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+stroke-linejoin="round" aria-hidden="true">
+<circle cx="12" cy="12" r="10"/><path d="M7.5 12.5l3 3 6-6.5"/></svg>
+<h2>$done</h2><p class="hint">$done_hint</p></section>
+<footer id="foot">$network</footer>
 <script nonce="$nonce">
 (function () {
+  var texts = $texts;
   var get = function (id) { return document.getElementById(id); };
-  var file = get('file'), confirmed = get('confirm'), send = get('send');
-  var progress = get('progress'), result = get('result'), busy = false;
-  function refresh() { send.disabled = busy || !confirmed.checked || !file.files.length; }
+  var file = get('file'), confirmed = get('confirm'), send = get('send'), name = get('name');
+  var progress = get('progress'), result = get('result'), busy = false, unset = name.textContent;
+  function refresh() {
+    send.disabled = busy || !confirmed.checked || !file.files.length;
+    name.textContent = file.files.length ? file.files[0].name : unset;
+    get('box').className = file.files.length ? 'file chosen' : 'file';
+  }
   function show(text, kind) { result.textContent = text; result.className = kind; }
   function finish(text) { busy = false; progress.hidden = true; refresh(); show(text, 'bad'); }
   file.addEventListener('change', function () { show('', ''); refresh(); });
   confirmed.addEventListener('change', refresh);
   send.addEventListener('click', function () {
     var chosen = file.files[0];
-    if (!chosen.size) { show('文件是空的 / The file is empty', 'bad'); return; }
-    if (chosen.size > $max_bytes) { show('文件太大 / The file is too large', 'bad'); return; }
+    if (!chosen.size) { show(texts.empty, 'bad'); return; }
+    if (chosen.size > $max_bytes) { show(texts.large, 'bad'); return; }
     var request = new XMLHttpRequest();
     request.open('POST', location.pathname);
     request.setRequestHeader('X-File-Name', encodeURIComponent(chosen.name));
@@ -368,24 +430,20 @@ Keep the phone on the same network as Kodi and use its normal browser.</small>
     request.upload.addEventListener('progress', function (e) {
       if (e.lengthComputable) { progress.value = e.loaded / e.total; }
     });
-    request.upload.addEventListener('load', function () {
-      show('已发送，Kodi 正在检查… / Kodi is checking the file…', '');
-    });
+    request.upload.addEventListener('load', function () { show(texts.checking, ''); });
     request.addEventListener('load', function () {
       if (request.status === 200) {
-        get('steps').hidden = true;
-        show('完成，字幕已交给 Kodi，可以关闭本页。 / Done, you can close this page.', 'good');
+        get('steps').hidden = get('foot').hidden = true;
+        get('done').hidden = false;
         return;
       }
       var message = '';
       try { message = JSON.parse(request.responseText).message; } catch (e) { }
-      finish(message || '会话已失效，请在 Kodi 上重新开始 / Session over, start again in Kodi');
+      finish(message || texts.over);
     });
-    request.addEventListener('error', function () {
-      finish('连接中断：请检查网络，或在 Kodi 上重新开始 / Connection lost');
-    });
+    request.addEventListener('error', function () { finish(texts.lost); });
     busy = true; refresh(); progress.value = 0; progress.hidden = false;
-    show('正在发送… / Sending…', '');
+    show(texts.sending, '');
     request.send(chosen);
   });
   refresh();

@@ -9,7 +9,7 @@
 - 已知的失败都抛出 `ProviderError`，状态码见 `models.py`。未预料的异常由 `Service` 记为 `parse_error`，不影响其他源。
 - `http.ok` 的默认映射：429 是 `rate_limited`，401 是 `authentication_failed`，其他非 2xx 是 `network_error`。
 - 失败不会让插件暂停访问该源，下一次搜索或下载照常请求；一次搜索内不重试限流。
-- `challenge_required` 必须带上人可以打开的官方页面 `page_url`，供手机辅助下载使用。
+- `challenge_required` 必须带上人可以打开的官方页面 `page_url`，供手机下载使用。
 
 | 源 | 搜索方式 | 可用于查找的外部 ID | 凭证 |
 | --- | --- | --- | --- |
@@ -74,12 +74,12 @@
 | 字幕表 | 同上 | 区块 `div.bg-white.shadow-sm.rounded-3.mb-5` 的直接子 `div`；带 `bg-light` 的是集数或「合集」标题；字幕链接 `a.link-dark[href^="/a/"]` |
 
 - 作品 ID 就是豆瓣 ID，所以其他源找到的豆瓣 ID 可以直接打开作品页；页面不存在（404）时改用片名搜索。
-- 不自动下载：网站在下载前要求微信公众号或 Turnstile 验证，插件不绕过它们，`download` 直接返回 `challenge_required` 和字幕页，由手机辅助下载完成。
+- 不自动下载：网站在下载前要求微信公众号或 Turnstile 验证，插件不绕过它们，`download` 直接返回 `challenge_required` 和字幕页，由手机下载完成。
 
 | 检查 | 结果 |
 | --- | --- |
 | Interstellar、Breaking Bad 第四季的搜索、作品页、字幕表 | 已验证 |
-| 下载 | 实测被要求微信公众号验证，所以改为手机辅助下载 |
+| 下载 | 实测被要求微信公众号验证，所以改为手机下载 |
 
 ## OpenSubtitles
 

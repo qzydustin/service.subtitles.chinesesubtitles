@@ -18,7 +18,7 @@
 | `cache.py` | SQLite 缓存 |
 | `archive.py`、`_gbk_codec.py` | 识别、解压和检查下载内容；修复 ZIP 里的中文文件名 |
 | `autosave.py` | 把字幕包里的文件对应到各集视频 |
-| `handoff.py`、`qr.py` | 手机辅助下载的临时网页和二维码 |
+| `handoff.py`、`qr.py` | 手机下载的临时网页和二维码 |
 | `moviehash.py` | OpenSubtitles 文件哈希 |
 
 | kodi 模块 | 职责 |
@@ -27,7 +27,7 @@
 | `actions.py` | 健康检查和清除缓存 |
 | `media.py` | 从 Kodi 元数据、文件名或用户输入得到 `MediaContext` |
 | `config.py` | 读取设置（含代理），一次性清空 v1 设置 |
-| `handoff_dialog.py` | 手机辅助下载的电视端窗口 |
+| `handoff_dialog.py` | 手机下载的电视端窗口 |
 | `common.py` | 日志、通知、本地化文本等公用函数 |
 
 ## 搜索流程
@@ -139,7 +139,7 @@
 
 当前视频用的文件由 Kodi 自己保存。其他集每个视频只写一份，优先选与当前文件相同的语言版本。目标是视频所在文件夹，或 Kodi 设置的自定义字幕文件夹；写入失败时改用后者。除非打开 `overwrite_subtitles`，已有文件不会被覆盖。包里没有能确定对应当前视频的文件时，由用户选择，这次不分发；播放网络流时也不分发。
 
-## 手机辅助下载
+## 手机下载
 
 用户同意后，`HandoffSession` 才在本机的一个局域网 IPv4 地址和随机端口上启动 HTTP 服务。手机把文件作为请求体发来，电视端用 `archive.unpack` 检查；不合格的可以在同一次会话中重传，合格后会话立即结束。
 

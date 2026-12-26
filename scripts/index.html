@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{NAME}} · Kodi 中文字幕插件</title>
+<meta name="description" content="Kodi 中文字幕插件 {{NAME}}：同时搜索 Zimuku、ASSRT、SubHD 和 OpenSubtitles.com。">
+<link rel="icon" href="icon.png">
+<style>
+:root { --page: #f5f5f7; --card: #fff; --text: #1d1d1f; --soft: #6e6e73; --line: #e3e3e8;
+        --main: #0b62c4; --code: #f0f0f3; }
+@media (prefers-color-scheme: dark) {
+  :root { --page: #000; --card: #1c1c1e; --text: #f5f5f7; --soft: #a1a1a6; --line: #38383a;
+          --main: #6cb0ff; --code: #2c2c2e; }
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font: 16px/1.7 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+       color: var(--text); background: var(--page); max-width: 46rem; margin: 0 auto;
+       padding: 56px 20px 40px; overflow-wrap: anywhere; }
+a { color: var(--main); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header { text-align: center; margin-bottom: 32px; }
+header img { width: 88px; height: 88px; border-radius: 20px; }
+h1 { font-size: 34px; line-height: 1.2; margin: 14px 0 2px; }
+.version { color: var(--soft); font-size: 14px; }
+.intro > p:first-child { font-size: 18px; text-align: center; margin-bottom: 20px; }
+.card, details { background: var(--card); border-radius: 16px; }
+.card { padding: 22px 24px 10px; margin: 28px 0; }
+.card h2 { font-size: 20px; margin-bottom: 6px; }
+.card ul { padding: 0; margin: 0; }
+.card li { margin: 0; list-style: none; padding: 12px 0; }
+.card li + li { border-top: 1px solid var(--line); }
+.card li a { font-weight: 600; }
+.card span { display: block; color: var(--soft); font-size: 14px; }
+details { margin-bottom: 10px; }
+summary { cursor: pointer; padding: 15px 24px; font-weight: 600; font-size: 17px; }
+details > div { padding: 0 24px 8px; }
+p, ul, ol, pre { margin-bottom: 12px; }
+ul, ol { padding-left: 1.4em; }
+li { margin-bottom: 6px; }
+h3 { font-size: 16px; margin: 20px 0 6px; }
+table { width: 100%; border-collapse: collapse; font-size: 15px; margin-bottom: 12px; }
+th, td { text-align: left; vertical-align: top; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); }
+th { color: var(--soft); font-weight: 500; }
+td:first-child { min-width: 6.5em; }
+pre, code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 14px;
+            background: var(--code); border-radius: 8px; }
+pre { padding: 12px 16px; white-space: pre-wrap; }
+code { padding: 2px 6px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+pre code { padding: 0; }
+footer { text-align: center; color: var(--soft); font-size: 14px; margin-top: 32px; }
+</style>
+</head>
+<body>
+<header>
+<img src="icon.png" alt="">
+<h1>{{NAME}}</h1>
+<p class="version">版本 {{VERSION}} · Kodi 21+</p>
+</header>
+<div class="intro">{{INTRO}}</div>
+<!-- Kodi lists this page as a folder: only links whose text equals the address
+     count (HTTPDirectory, NameMatchesLink), so notes stay outside the links -->
+<section class="card">
+<h2>下载</h2>
+<ul>
+<li><a href="{{REPO_ZIP}}">{{REPO_ZIP}}</a><span>推荐：安装插件库，以后自动更新</span></li>
+<li><a href="repo/zips/service.subtitles.chinesesubtitles/service.subtitles.chinesesubtitles-{{VERSION}}.zip">service.subtitles.chinesesubtitles-{{VERSION}}.zip</a><span>仅安装当前版本，更新时需重新下载</span></li>
+</ul>
+</section>
+{{CHAPTERS}}
+<footer><a href="https://github.com/qzydustin/service.subtitles.chinesesubtitles">源代码与反馈</a> · GPL-3.0</footer>
+</body>
+</html>

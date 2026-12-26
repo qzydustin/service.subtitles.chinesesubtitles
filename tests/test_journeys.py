@@ -93,7 +93,7 @@ def test_a_season_pack_in_a_rar(world):
     breaking_bad(world, 12)
     world.search()
     assert "pack 12" in world.download("S04.BluRay")
-    assert world.seen == ["其他集已有的字幕没有被覆盖：1 个"]
+    assert world.seen == ["已保留其他集原有的 1 个字幕"]
 
 
 def anime(world, episode):
@@ -181,7 +181,7 @@ def test_the_user_is_told_once_which_site_is_slow(world, monkeypatch):
     monkeypatch.setattr(plugin, "PATIENCE", 0.3)
     breaking_bad(world)
     world.web.slow = {"zimuku": 0.5}
-    assert sites(world.search()) == SITES and world.seen == ["还在等 Zimuku"]
+    assert sites(world.search()) == SITES and world.seen == ["仍在等待 Zimuku 响应"]
 
 
 def test_a_challenge_leads_to_the_phone(world):
@@ -190,7 +190,7 @@ def test_a_challenge_leads_to_the_phone(world):
     world.search()
     assert world.download("Zimuku", answers=[False]) is None
     (question,), = world.seen
-    assert question.startswith("Zimuku 无法自动下载：需要人工验证。")
+    assert question.startswith("无法从 Zimuku 自动下载（需要人工验证）")
     world.uploads = [("page.html", b"<html>please verify</html>"),
                      ("片.zip", zipped({"Interstellar.srt": srt("from the phone", 160)}))]
     assert "from the phone" in world.download("Zimuku", answers=[True])
@@ -219,5 +219,5 @@ def test_leaving_the_question_leads_to_the_title(world):
     world.web.works = [film("61", "某片 Something", 2012), film("62", "某片 Something", 2019)]
     world.play("m/某片.mkv", 160)
     assert world.search(answers=[None, True, None]) == []
-    assert [shown[0] for shown in world.seen][0::2] == ["请确认影视条目", "修正影片信息"]
+    assert [shown[0] for shown in world.seen][0::2] == ["选择正在播放的影片", "修改影片信息"]
     assert len(world.search(answers=["2019"])) == 2      # nothing was remembered

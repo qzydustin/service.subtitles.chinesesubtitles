@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-import datetime
 import hashlib
-import html
 import os
+import re
 import shutil
 import sys
 import zipfile
@@ -15,6 +14,8 @@ REPO_ID = "repository.chinesesubtitles"
 DIST_DIR = Path("dist")
 SITE_DIR = DIST_DIR / "kodi-repo"
 ZIPS_DIR = SITE_DIR / "repo" / "zips"
+PAGE = Path("scripts/index.html")
+FOR_DEVELOPERS = ("开发", "许可")
 
 
 def read_addon_version(addon_xml):
@@ -83,125 +84,29 @@ def write_addons_xml():
 
 
 def write_index_html():
-    readme = Path("README.md").read_text(encoding="utf-8")
-    body = markdown.markdown(readme, extensions=["fenced_code", "nl2br", "sane_lists"])
-    # this page IS the download page: drop the README's pointer to it
-    # (silently kept again if the README wording ever changes)
-    body = body.replace(
-        '<p>也可以从<a href="https://qzydustin.github.io/service.subtitles.chinesesubtitles/">'
-        '下载页面</a>直接下载。</p>', "")
-    # the downloads box leads the page: split the rendered README at its
-    # first section heading so the links sit right after the intro
-    intro, sep, sections = body.partition("<h2")
-    sections = sep + sections
+    """The download page: the README's introduction, the zips, and its chapters
+    for users, which open on a tap."""
+    # this page is the download page: without the README's pointer to it
+    readme = re.sub(r"\n也可以从\[下载页面\].*\n", "\n", Path("README.md").read_text(encoding="utf-8"))
+    _, intro, *chapters = re.split(r"^#{1,2} ", readme, flags=re.MULTILINE)
+    chapters = dict(chapter.split("\n", 1) for chapter in chapters)
+    name, intro = intro.split("\n", 1)
+    page = PAGE.read_text(encoding="utf-8")
+    for key, value in {
+            "NAME": name, "INTRO": render(intro),
+            "VERSION": read_addon_version("addon.xml"),
+            "REPO_ZIP": f"{REPO_ID}-{read_addon_version(Path(REPO_ID) / 'addon.xml')}.zip",
+            "CHAPTERS": "\n".join(
+                f"<details{' open' if title == '安装' else ''}><summary>{title}</summary>"
+                f"<div>{render(text)}</div></details>"
+                for title, text in chapters.items() if title not in FOR_DEVELOPERS)}.items():
+        page = page.replace("{{%s}}" % key, value)
+    (SITE_DIR / "index.html").write_text(page, encoding="utf-8")
+    shutil.copy2("resources/icon.png", SITE_DIR / "icon.png")
 
-    repo_version = read_addon_version(Path(REPO_ID) / "addon.xml")
-    addon_version = read_addon_version("addon.xml")
-    repo_zip = f"{REPO_ID}-{repo_version}.zip"
-    addon_zip = f"repo/zips/{ADDON_ID}/{ADDON_ID}-{addon_version}.zip"
-    # Kodi's HTTPS directory browser lists this very page's anchors, but
-    # only accepts those whose link text equals the href (HTTPDirectory's
-    # NameMatchesLink) — the zip filenames must stay the anchor text, and
-    # human annotations ride along outside the <a>. Kodi fetches
-    # addons.xml/addons.xml.md5 by URL from the repository add-on's own
-    # addon.xml, so the page needs no link to them
-    downloads = """<h2>下载</h2>
-<ul>
-  <li><a href="{repo_zip}">{repo_zip}</a>（推荐，可自动接收更新）</li>
-  <li><a href="{addon_zip}">{addon_name}</a>（直接安装当前版本，更新需重装）</li>
-</ul>
-""".format(
-        repo_zip=html.escape(repo_zip),
-        addon_zip=html.escape(addon_zip),
-        addon_name=html.escape(f"{ADDON_ID}-{addon_version}.zip"),
-    )
 
-    content = """<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ChineseSub</title>
-  <meta name="description" content="Kodi 中文字幕插件 ChineseSub：同时搜索 Zimuku、ASSRT、SubHD 和 OpenSubtitles.com。">
-  <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      line-height: 1.7;
-      color: #333;
-      background: #f7f8fa;
-      padding: 2rem 1rem;
-    }
-    .container {
-      max-width: 800px;
-      margin: 0 auto;
-      background: #fff;
-      border-radius: 12px;
-      box-shadow: 0 2px 12px rgba(0,0,0,0.08);
-      padding: 3rem;
-    }
-    h1 { font-size: 2rem; margin-bottom: 0.5rem; color: #1a1a2e; }
-    h2 { font-size: 1.4rem; margin-top: 2rem; margin-bottom: 0.8rem; color: #1a1a2e; border-bottom: 2px solid #e8e8e8; padding-bottom: 0.3rem; }
-    p, li { margin-bottom: 0.6rem; }
-    ul, ol { padding-left: 1.5rem; }
-    a { color: #2563eb; text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    pre {
-      background: #f4f4f8;
-      border: 1px solid #e2e2e8;
-      border-radius: 6px;
-      padding: 1rem;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      word-wrap: break-word;
-      font-size: 0.9rem;
-      margin: 0.8rem 0;
-    }
-    code {
-      font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
-      font-size: 0.9em;
-    }
-    :not(pre) > code {
-      background: #f0f0f5;
-      padding: 0.15rem 0.4rem;
-      border-radius: 4px;
-    }
-    .downloads {
-      margin-top: 2rem;
-      background: #f0f7ff;
-      border: 1px solid #d0e3f7;
-      border-radius: 8px;
-      padding: 1.5rem;
-    }
-    .downloads h2 { border-bottom: none; margin-top: 0; color: #1a4a7a; }
-    .downloads li { margin-bottom: 0.6rem; }
-    footer {
-      text-align: center;
-      margin-top: 2rem;
-      font-size: 0.85rem;
-      color: #999;
-    }
-  </style>
-</head>
-<body>
-<div class="container">
-{{INTRO}}
-<div class="downloads">
-{{DOWNLOADS}}
-</div>
-{{SECTIONS}}
-<footer><a href="https://github.com/qzydustin/service.subtitles.chinesesubtitles">GitHub</a> &middot; ChineseSubtitles &copy; {{YEAR}}</footer>
-</div>
-</body>
-</html>
-"""
-    # placeholder replace, not %-format: the CSS must stay free to use %
-    content = (content
-               .replace("{{INTRO}}", intro)
-               .replace("{{SECTIONS}}", sections)
-               .replace("{{DOWNLOADS}}", downloads)
-               .replace("{{YEAR}}", str(datetime.date.today().year)))
-    (SITE_DIR / "index.html").write_text(content, encoding="utf-8")
+def render(text):
+    return markdown.markdown(text, extensions=["fenced_code", "sane_lists", "tables"])
 
 
 def main():

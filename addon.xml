@@ -13,16 +13,16 @@
         <summary lang="en_GB">Chinese Subtitles</summary>
         <summary lang="zh_CN">中文字幕</summary>
         <description lang="en_GB">Searches Zimuku, ASSRT, SubHD and OpenSubtitles.com at once, and saves season packs episode by episode.</description>
-        <description lang="zh_CN">同时搜索 Zimuku、ASSRT 射手网(伪)、SubHD 和 OpenSubtitles.com，并把整季字幕包按集保存。</description>
+        <description lang="zh_CN">同时搜索 Zimuku、ASSRT 射手网(伪)、SubHD 和 OpenSubtitles.com，整季字幕包自动按集保存。</description>
         <platform>all</platform>
         <license>GPL-3.0-only</license>
         <news>v2.0.0
-- 新增 ASSRT 和 OpenSubtitles.com，四个字幕源并行搜索
-- 用豆瓣、IMDb、TMDB ID 互相确认影视条目，并记住你的选择
-- 网站要求人工验证时，可以用手机完成下载再传给 Kodi
-- 字幕时长与影片明显不符时提醒
-- 新增字幕源检查和缓存
-- 旧设置会清空一次，请重新检查设置</news>
+- 新增 ASSRT 和 OpenSubtitles.com，四个字幕源同时搜索
+- 影片识别更准确；无法确定时由你选择，并记住结果
+- 网站要求人工验证时，可以用手机下载，再发送到 Kodi
+- 字幕与视频时长相差较大时会提醒
+- 新增字幕源检查和搜索结果缓存
+- 从 1.x 升级后原有设置会被清空，请重新设置</news>
         <assets>
             <icon>resources/icon.png</icon>
             <fanart>resources/fanart.jpeg</fanart>

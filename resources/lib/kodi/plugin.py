@@ -45,7 +45,7 @@ class Waiting:
     def __call__(self, names, seconds):
         if seconds >= PATIENCE and not self._told:
             self._told = True
-            notify(L(30716) % ", ".join(PROVIDERS[name].label for name in names))
+            notify(L(30716) % " / ".join(PROVIDERS[name].label for name in names))
 
 
 def make_service(cancelled):
@@ -232,7 +232,7 @@ def from_phone(title, page_url):
         log(f"phone download: {type(e).__name__}", xbmc.LOGWARNING)
         status = NETWORK_ERROR
     if status not in (OK, CANCELLED):
-        notify(status_text(status))
+        notify(f"{L(30210)}: {status_text(status)}")
     return received[0] if received else None
 
 
@@ -254,7 +254,7 @@ def pick_file(result, filed=None):
         last = archive.misfit(paths[name], duration)
         if last is not None:
             reasons.append(L(30713) % tuple(timedelta(seconds=int(t)) for t in (last, duration)))
-        return ", ".join(reasons)
+        return " / ".join(reasons)
 
     if len(fitting) == 1 and not doubt(fitting[0]):
         picked = fitting[0]

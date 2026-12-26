@@ -40,7 +40,7 @@ msgid "OpenSubtitles.com"
 msgstr ""
 
 msgctxt "#30020"
-msgid "Shown first"
+msgid "List first"
 msgstr ""
 
 msgctxt "#30030"
@@ -52,7 +52,7 @@ msgid "API token"
 msgstr ""
 
 msgctxt "#30032"
-msgid "From your user panel on assrt.net. Kodi stores it unencrypted in the add-on's settings file."
+msgid "Find it in your user panel on assrt.net. Kodi saves it in plain text."
 msgstr ""
 
 msgctxt "#30040"
@@ -68,7 +68,7 @@ msgid "Password (optional)"
 msgstr ""
 
 msgctxt "#30045"
-msgid "Signing in uses your account's download quota. Kodi stores the password unencrypted."
+msgid "Sign in to use your own download quota. Kodi saves the password in plain text."
 msgstr ""
 
 msgctxt "#30100"
@@ -92,7 +92,7 @@ msgid "Bilingual only"
 msgstr ""
 
 msgctxt "#30110"
-msgid "Kinds of subtitles"
+msgid "Subtitle types"
 msgstr ""
 
 msgctxt "#30114"
@@ -104,11 +104,11 @@ msgid "Season packs"
 msgstr ""
 
 msgctxt "#30201"
-msgid "Save a pack's subtitles for the other episodes too"
+msgid "Also save subtitles for the other episodes"
 msgstr ""
 
 msgctxt "#30210"
-msgid "Phone-assisted download"
+msgid "Download with your phone"
 msgstr ""
 
 msgctxt "#30310"
@@ -116,39 +116,39 @@ msgid "Proxy"
 msgstr ""
 
 msgctxt "#30315"
-msgid "Proxy address (empty: Kodi's proxy)"
+msgid "Proxy address (blank: use Kodi's proxy)"
 msgstr ""
 
 msgctxt "#30401"
-msgid "Check the providers"
+msgid "Check providers"
 msgstr ""
 
 msgctxt "#30402"
-msgid "Checks whether one or all providers work, without spending download quota."
+msgid "See whether the providers are working. This doesn't use up any downloads."
 msgstr ""
 
 msgctxt "#30411"
-msgid "Clear the cache"
+msgid "Clear cache"
 msgstr ""
 
 msgctxt "#30412"
-msgid "Forgets remembered works, your corrections and recent searches. Saved subtitles stay."
+msgid "Clears recent searches, remembered titles and your corrections. Saved subtitles are kept."
 msgstr ""
 
 msgctxt "#30700"
-msgid "Which one is it?"
+msgid "Select the title you are watching"
 msgstr ""
 
 msgctxt "#30701"
-msgid "Which file fits this video?"
+msgid "Choose the subtitle for this video"
 msgstr ""
 
 msgctxt "#30702"
-msgid "No subtitles found. Correct the title, year or episode and search again?"
+msgid "No subtitles found. Edit the title, year or episode and try again?"
 msgstr ""
 
 msgctxt "#30703"
-msgid "The archive holds no usable subtitle, only: %s"
+msgid "No usable subtitle in this archive. It contains: %s"
 msgstr ""
 
 msgctxt "#30704"
@@ -160,35 +160,35 @@ msgid "All providers"
 msgstr ""
 
 msgctxt "#30706"
-msgid "Checking the providers…"
+msgid "Checking providers…"
 msgstr ""
 
 msgctxt "#30707"
-msgid "%s cannot be downloaded automatically: %s. Continue on your phone?"
+msgid "Couldn't download from %s: %s. Use your phone instead?"
 msgstr ""
 
 msgctxt "#30708"
-msgid "No local network address was found, so a phone cannot connect."
+msgid "No local network address found, so your phone can't connect."
 msgstr ""
 
 msgctxt "#30709"
-msgid "Kept existing subtitles of other episodes: %d"
+msgid "Kept subtitles already saved for other episodes: %d"
 msgstr ""
 
 msgctxt "#30710"
-msgid "The video has changed, so this subtitle was not loaded."
+msgid "The video has changed, so the subtitle wasn't loaded."
 msgstr ""
 
 msgctxt "#30711"
-msgid "This subtitle may not fit"
+msgid "This subtitle may not match"
 msgstr ""
 
 msgctxt "#30712"
-msgid "This subtitle may not fit (%s). Use it anyway?"
+msgid "This subtitle may not match (%s). Use it anyway?"
 msgstr ""
 
 msgctxt "#30713"
-msgid "last line at %s, video runs %s"
+msgid "ends at %s, video is %s long"
 msgstr ""
 
 msgctxt "#30714"
@@ -196,7 +196,7 @@ msgid "for another episode"
 msgstr ""
 
 msgctxt "#30715"
-msgid "Subtitles were found, but your filters hide all of them."
+msgid "Subtitles were found, but your filters hide them all."
 msgstr ""
 
 msgctxt "#30716"
@@ -204,7 +204,7 @@ msgid "Still waiting for %s"
 msgstr ""
 
 msgctxt "#30720"
-msgid "Correct the details"
+msgid "Edit details"
 msgstr ""
 
 msgctxt "#30721"
@@ -212,7 +212,7 @@ msgid "Movie"
 msgstr ""
 
 msgctxt "#30722"
-msgid "TV series"
+msgid "TV show"
 msgstr ""
 
 msgctxt "#30723"
@@ -228,7 +228,7 @@ msgid "Title"
 msgstr ""
 
 msgctxt "#30726"
-msgid "Kind"
+msgid "Type"
 msgstr ""
 
 msgctxt "#30727"
@@ -244,7 +244,7 @@ msgid "Episode"
 msgstr ""
 
 msgctxt "#30730"
-msgid "Episode counted from season 1"
+msgid "Episode number across all seasons"
 msgstr ""
 
 msgctxt "#30731"
@@ -252,19 +252,19 @@ msgid "%s (0 = unknown)"
 msgstr ""
 
 msgctxt "#30740"
-msgid "Phone-assisted download"
+msgid "Download with your phone"
 msgstr ""
 
 msgctxt "#30741"
-msgid "Scan the code or open this address on your phone:"
+msgid "Scan the code, or open this address on your phone:"
 msgstr ""
 
 msgctxt "#30742"
-msgid "Phone and Kodi must be on the same network."
+msgid "Your phone and Kodi must be on the same network."
 msgstr ""
 
 msgctxt "#30743"
-msgid "Waiting for the file…"
+msgid "Waiting for your file…"
 msgstr ""
 
 msgctxt "#30744"
@@ -284,7 +284,7 @@ msgid "Press Back to cancel"
 msgstr ""
 
 msgctxt "#30800"
-msgid "OK"
+msgid "Working"
 msgstr ""
 
 msgctxt "#30801"
@@ -292,19 +292,19 @@ msgid "No results"
 msgstr ""
 
 msgctxt "#30802"
-msgid "Disabled"
+msgid "Turned off"
 msgstr ""
 
 msgctxt "#30803"
-msgid "Not configured"
+msgid "Not set up"
 msgstr ""
 
 msgctxt "#30804"
-msgid "Account or token refused"
+msgid "Account or token rejected"
 msgstr ""
 
 msgctxt "#30805"
-msgid "Rate limited"
+msgid "Too many requests"
 msgstr ""
 
 msgctxt "#30806"
@@ -316,11 +316,11 @@ msgid "Timed out"
 msgstr ""
 
 msgctxt "#30808"
-msgid "Human check required"
+msgid "Verification required"
 msgstr ""
 
 msgctxt "#30809"
-msgid "Unexpected reply"
+msgid "Unexpected response"
 msgstr ""
 
 msgctxt "#30810"
@@ -340,11 +340,11 @@ msgid "Search"
 msgstr ""
 
 msgctxt "#30821"
-msgid "Details"
+msgid "Detail page"
 msgstr ""
 
 msgctxt "#30822"
-msgid "Access"
+msgid "Sign-in"
 msgstr ""
 
 msgctxt "#30823"
@@ -352,5 +352,5 @@ msgid "Download"
 msgstr ""
 
 msgctxt "#30824"
-msgid "Settings"
+msgid "Status"
 msgstr ""

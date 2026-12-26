@@ -118,6 +118,15 @@ def test_page():
     assert session.token not in body
 
 
+def test_page_speaks_the_phones_language():
+    with running() as session:
+        pages = [exchange(session, request(session, Accept_Language=wanted))[2]
+                 for wanted in ("zh-CN,zh;q=0.9,en;q=0.8", "en-US,en;q=0.9")]
+    assert 'lang="zh-CN"' in pages[0] and "发送到 Kodi" in pages[0]
+    assert 'lang="en"' in pages[1] and "Send to Kodi" in pages[1]
+    assert not re.search("发送|选择", pages[1])
+
+
 def test_success_and_single_use():
     with running() as session:
         with caller(session, "") as files:
