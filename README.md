@@ -85,7 +85,7 @@ Zimuku、SubHD 和 OpenSubtitles.com 安装后即可使用。ASSRT 需要填写 
 
 [docs/architecture.md](docs/architecture.md) 说明代码结构和搜索流程，[docs/providers.md](docs/providers.md) 说明各字幕源的接口，以及如何新增字幕源。
 
-    python3 -m pip install pytest requests beautifulsoup4
+    python3 -m pip install pytest requests beautifulsoup4 Kodistubs
     python3 -m pytest           # 离线测试
     python3 -m pytest --live    # 另外访问真实网站，请勿频繁运行
     ./package.sh                # 把已提交的 HEAD 打包到 dist/
